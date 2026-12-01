@@ -1,0 +1,273 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 84c0947..d3781d2 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -1000,6 +1000,19 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+   // waiting here forever. Log what a wait that lasts over 2 s is waiting for (once per wait,
+   // and again every 10 s), so the missing writer can be found.
+   const auto wait_start = std::chrono::steady_clock::now();
++  // iOS patch 0022: count memory waits and the time they take.
++  struct DiagMemoryWait {
++    bool on;
++    std::chrono::steady_clock::time_point start;
++    ~DiagMemoryWait() {
++      if (!on) return;
++      diag_gpu_counters[3].fetch_add(1, std::memory_order_relaxed);
++      diag_gpu_counters[4].fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
++                                         std::chrono::steady_clock::now() - start)
++                                         .count(),
++                                     std::memory_order_relaxed);
++    }
++  } diag_memory_wait{is_memory, wait_start};
+   auto next_wait_log = wait_start + std::chrono::seconds(2);
+   const auto back_off = [&attempts] {
+     constexpr u32 kYields = 16;
+@@ -1068,6 +1081,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+     if (!matched && is_memory && !wait_broken &&
+         std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(2)) {
+       wait_broken = true;
++      diag_gpu_counters[5].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0022
+       const u32 word_address = poll_reg_addr & ~static_cast<u32>(0x3);
+       if ((wait_info & 0x7) == 0x3) {
+         const u32 forced = (value & ~mask) | (ref & mask);
+@@ -1633,3 +1647,10 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+ }
+ 
+ }  // namespace rex::gpu
++
++// iOS patch 0022: lets the iPad shell read the GPU counters.
++extern "C" __attribute__((visibility("default"))) void rex_diag_gpu_counters(uint64_t* out, int count) {
++  for (int i = 0; i < count && i < 6; ++i) {
++    out[i] = rex::gpu::diag_gpu_counters[i].load(std::memory_order_relaxed);
++  }
++}
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 9b53f4f..657a175 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <cstdint>  // iOS patch 0022
+ #include <bit>
+ #include <cstring>
+ #include <memory>
+@@ -42,6 +43,13 @@
+ 
+ namespace rex::gpu {
+ 
++/**
++ * iOS patch 0022: counters for the iPad shell's diagnostics (read with rex_diag_gpu_counters).
++ * 0 export copies, 1 bytes copied, 2 microseconds copying, 3 memory waits (WAIT_REG_MEM on
++ * memory), 4 microseconds in them, 5 hang breaker uses.
++ */
++inline std::atomic<uint64_t> diag_gpu_counters[6];
++
+ class XenosGraphicsDriverBase;
+ class XenosSettings;
+ class Shader;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 2416dc2..80b250b 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include <atomic>  // iOS patch 0015
++#include <chrono>  // iOS patch 0022
++#include <cstdlib>  // iOS patch 0022
+ #include <algorithm>
+ #include <array>
+ #include <bit>
+@@ -3455,6 +3457,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     }
+     draw_state::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
+   }
++  // iOS patch 0022: copy a finished group of export draws before the next, non-exporting draw.
++  static const bool export_flush_batch = [] {
++    const char* mode = std::getenv("NFSMW_EXPORT_FLUSH");
++    return mode && std::string_view(mode) == "batch";
++  }();
++  if (export_flush_batch && !memexport_used_vertex && !pending_memexport_ranges_.empty()) {
++    FlushPendingGpuWrites();
++  }
+ 
+   bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
+   bool is_rasterization_done =
+@@ -4541,6 +4551,7 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   for (const draw_state::MemExportRange& range : pending_memexport_ranges_) {
+     total_size += range.size_bytes;
+   }
++  const auto diag_start = std::chrono::steady_clock::now();  // iOS patch 0022
+   if (!total_size) {
+     pending_memexport_ranges_.clear();
+     return false;
+@@ -4604,6 +4615,12 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   dfn.vkUnmapMemory(device, readback_memory);
+   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+   dfn.vkFreeMemory(device, readback_memory, nullptr);
++  diag_gpu_counters[0].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0022
++  diag_gpu_counters[1].fetch_add(total_size, std::memory_order_relaxed);
++  diag_gpu_counters[2].fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
++                                     std::chrono::steady_clock::now() - diag_start)
++                                     .count(),
++                                 std::memory_order_relaxed);
+   static u32 flushes_logged = 0;
+   if (flushes_logged++ < 4) {
+     REXGPU_WARN("FlushPendingGpuWrites: copied {} memory export ranges ({} bytes)",
+diff --git a/src/kernel/diag_counters.h b/src/kernel/diag_counters.h
+new file mode 100644
+index 0000000..84b7055
+--- /dev/null
++++ b/src/kernel/diag_counters.h
+@@ -0,0 +1,31 @@
++/**
++ * iOS patch 0022: counters for the iPad shell's diagnostics (read with rex_diag_kernel_counters).
++ * 0 waits started, 1 waits that timed out, 2 microseconds spent waiting, 3 events set or pulsed,
++ * 4 semaphore releases. Relaxed atomics: counting only, no ordering.
++ */
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace rex::kernel::diag {
++
++inline std::atomic<uint64_t> counters[5];
++
++inline void Add(int index, uint64_t value = 1) {
++  counters[index].fetch_add(value, std::memory_order_relaxed);
++}
++
++/** Counts one wait and the time it took. */
++struct WaitScope {
++  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++  WaitScope() { Add(0); }
++  ~WaitScope() {
++    Add(2, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
++                                                                  start)
++               .count());
++  }
++};
++
++}  // namespace rex::kernel::diag
+diff --git a/src/kernel/object/event_object.cpp b/src/kernel/object/event_object.cpp
+index 560c027..233a674 100644
+--- a/src/kernel/object/event_object.cpp
++++ b/src/kernel/object/event_object.cpp
+@@ -14,6 +14,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/kernel/object/event_object.h>
+ #include <rex/platform/sync.h>
++#include "kernel/diag_counters.h"
+ 
+ namespace rex::kernel {
+ 
+@@ -58,11 +59,13 @@ void EventObject::Query(u32* out_type, u32* out_state) {
+ }
+ 
+ i32 EventObject::Set() {
++  diag::Add(3);  // iOS patch 0022
+   event->Set();
+   return 1;
+ }
+ 
+ i32 EventObject::Pulse() {
++  diag::Add(3);  // iOS patch 0022
+   event->Pulse();
+   return 1;
+ }
+diff --git a/src/kernel/object/object.cpp b/src/kernel/object/object.cpp
+index 0908826..5f0af3a 100644
+--- a/src/kernel/object/object.cpp
++++ b/src/kernel/object/object.cpp
+@@ -31,6 +31,7 @@
+ #include <rex/kernel/object/object_table.h>
+ 
+ #include "kernel/thread_wait.h"
++#include "kernel/diag_counters.h"
+ 
+ namespace rex::kernel {
+ 
+@@ -125,6 +126,7 @@ X_STATUS MapResult(rex::platform::WaitResult result) {
+     case rex::platform::WaitResult::kUserCallback:
+       return X_STATUS_USER_APC;
+     case rex::platform::WaitResult::kTimeout:
++      diag::Add(1);  // iOS patch 0022
+       rex::platform::MaybeYield();
+       return X_STATUS_TIMEOUT;
+     default:
+@@ -220,6 +222,7 @@ void FreeObjectBlock(kernel::GuestAddressSpace* memory, u32 address, WorkspaceHe
+ 
+ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u32 wait_reason,
+               [[maybe_unused]] u32 processor_mode, u32 alertable, u64* opt_timeout) {
++  diag::WaitScope diag_wait;  // iOS patch 0022
+   WaitTarget target = TargetOf(runtime, object);
+   if (!target.handle) {
+     return X_STATUS_SUCCESS;
+@@ -245,6 +248,7 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
+ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
+                        const ObjectPin& wait_object, [[maybe_unused]] u32 wait_reason,
+                        [[maybe_unused]] u32 processor_mode, u32 alertable, u64* opt_timeout) {
++  diag::WaitScope diag_wait;  // iOS patch 0022
+   WaitTarget signal = TargetOf(runtime, signal_object);
+   WaitTarget wait = TargetOf(runtime, wait_object);
+   if (!wait.handle) {
+@@ -275,6 +279,7 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
+ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects, u32 wait_type,
+                       [[maybe_unused]] u32 wait_reason, [[maybe_unused]] u32 processor_mode,
+                       u32 alertable, u64* opt_timeout) {
++  diag::WaitScope diag_wait;  // iOS patch 0022
+   std::vector<WaitTarget> targets;
+   targets.reserve(objects.size());
+   std::vector<rex::platform::WaitHandle*> wait_handles;
+@@ -323,6 +328,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
+       case rex::platform::WaitResult::kUserCallback:
+         return X_STATUS_USER_APC;
+       case rex::platform::WaitResult::kTimeout:
++        diag::Add(1);  // iOS patch 0022
+         rex::platform::MaybeYield();
+         return X_STATUS_TIMEOUT;
+       case rex::platform::WaitResult::kFailed:
+@@ -354,6 +360,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
+     case rex::platform::WaitResult::kUserCallback:
+       return X_STATUS_USER_APC;
+     case rex::platform::WaitResult::kTimeout:
++      diag::Add(1);  // iOS patch 0022
+       rex::platform::MaybeYield();
+       return X_STATUS_TIMEOUT;
+     default:
+@@ -367,3 +374,11 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
+ }
+ 
+ }  // namespace rex::kernel
++
++// iOS patch 0022: lets the iPad shell read the counters (see kernel/diag_counters.h).
++extern "C" __attribute__((visibility("default"))) void rex_diag_kernel_counters(uint64_t* out,
++                                                                              int count) {
++  for (int i = 0; i < count && i < 5; ++i) {
++    out[i] = rex::kernel::diag::counters[i].load(std::memory_order_relaxed);
++  }
++}
+diff --git a/src/kernel/object/semaphore_object.cpp b/src/kernel/object/semaphore_object.cpp
+index 31b1cfa..02b66f6 100644
+--- a/src/kernel/object/semaphore_object.cpp
++++ b/src/kernel/object/semaphore_object.cpp
+@@ -15,6 +15,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/kernel/object/semaphore_object.h>
+ #include <rex/platform/sync.h>
++#include "kernel/diag_counters.h"
+ 
+ namespace rex::kernel {
+ 
+@@ -32,6 +33,7 @@ SemaphoreObject::SemaphoreObject(const X_KSEMAPHORE& header) {
+ }
+ 
+ bool SemaphoreObject::Release(i32 release_count, i32* out_previous_count) {
++  diag::Add(4);  // iOS patch 0022
+   i32 previous_count = 0;
+   const bool success = semaphore->Release(release_count, &previous_count);
+   if (out_previous_count) {

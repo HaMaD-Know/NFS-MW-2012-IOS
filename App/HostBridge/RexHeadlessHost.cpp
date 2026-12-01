@@ -31,6 +31,7 @@
 
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <os/proc.h>
 #include <pthread.h>
 
 // The project's own Xbox 360 test program (Tools/make_test_xex.py), recompiled by ReXGlue in CI.
@@ -982,6 +983,30 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   unsigned long long last_frames = 0;
   auto last_frame_change = start;
   int hang_reports = 0;
+  // Shell 0.1.28 diagnostics: the longest time without a new game frame in each 10-s window,
+  // the app's memory (what iPadOS counts against it, and what is left), and a thread report when
+  // the game stays slow (0.1.26 fell from 30 to 0 fps over 40 s before it froze).
+  double longest_gap_ms = 0;
+  // Patch 0022's counters (kernel waits and wake-ups, GPU export copies and waits), logged per
+  // 10 s as differences. Looked up in the libraries that define them; absent counters are skipped.
+  using CounterFn = void (*)(uint64_t *, int);
+  auto find_counters = [](const char *library, const char *symbol) -> CounterFn {
+    void *handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD);
+    return handle ? reinterpret_cast<CounterFn>(dlsym(handle, symbol)) : nullptr;
+  };
+  const CounterFn kernel_counters = find_counters("@rpath/librexkernel.dylib", "rex_diag_kernel_counters");
+  const CounterFn gpu_counters =
+      find_counters("@rpath/librexgpu-xenos-vulkan.dylib", "rex_diag_gpu_counters");
+  if (!kernel_counters || !gpu_counters) {
+    Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
+        ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
+  }
+  uint64_t kernel_last[5] = {}, gpu_last[6] = {};
+  if (kernel_counters) kernel_counters(kernel_last, 5);
+  if (gpu_counters) gpu_counters(gpu_last, 6);
+  int slow_windows = 0;
+  int slow_reports = 0;
+  auto next_slow_report = start;
   while (exit_reason.load() < 0) {
     if (!app.RunFrame()) break;
     // A hang report when no new game frame comes for 5 s, at most twice per run (the second, 5 s
@@ -989,6 +1014,10 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     const unsigned long long frames = graphics.GetFrameStats().frame_count;
     const auto now = std::chrono::steady_clock::now();
     if (frames != last_frames) {
+      if (last_frames > 0) {
+        longest_gap_ms = std::max(
+            longest_gap_ms, std::chrono::duration<double, std::milli>(now - last_frame_change).count());
+      }
       last_frames = frames;
       last_frame_change = now;
     } else if (frames > 0 && hang_reports < 2 && now - last_frame_change > std::chrono::seconds(5)) {
@@ -1000,11 +1029,51 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     if (now >= next_report) {
       next_report += std::chrono::seconds(10);
       const auto stats = graphics.GetFrameStats();
-      char text[160];
-      std::snprintf(text, sizeof text, "  Play: %.0f s, game frames %llu, %.1f fps",
+      task_vm_info_data_t vm{};
+      mach_msg_type_number_t vm_count = TASK_VM_INFO_COUNT;
+      const bool vm_ok = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm),
+                                   &vm_count) == KERN_SUCCESS;
+      const double used_mb = vm_ok ? vm.phys_footprint / 1048576.0 : -1;
+      const double left_mb = os_proc_available_memory() / 1048576.0;
+      char text[400];  // the counters line is about 250 characters
+      std::snprintf(text, sizeof text,
+                    "  Play: %.0f s, game frames %llu, %.1f fps, longest frame gap %.0f ms, "
+                    "memory %.0f MB used, %.0f MB available",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
-                    static_cast<unsigned long long>(stats.frame_count), stats.fps);
+                    static_cast<unsigned long long>(stats.frame_count), stats.fps, longest_gap_ms,
+                    used_mb, left_mb);
       Say(text);
+      longest_gap_ms = 0;
+      if (kernel_counters && gpu_counters) {
+        uint64_t k[5] = {}, g[6] = {};
+        kernel_counters(k, 5);
+        gpu_counters(g, 6);
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
+                      "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
+                      "memory waits %llu (%.0f ms), hang breaker %llu",
+                      static_cast<unsigned long long>(k[0] - kernel_last[0]),
+                      static_cast<unsigned long long>(k[1] - kernel_last[1]), (k[2] - kernel_last[2]) / 1e6,
+                      static_cast<unsigned long long>(k[3] - kernel_last[3]),
+                      static_cast<unsigned long long>(k[4] - kernel_last[4]),
+                      static_cast<unsigned long long>(g[0] - gpu_last[0]),
+                      static_cast<unsigned long long>((g[1] - gpu_last[1]) / 1024), (g[2] - gpu_last[2]) / 1e3,
+                      static_cast<unsigned long long>(g[3] - gpu_last[3]), (g[4] - gpu_last[4]) / 1e3,
+                      static_cast<unsigned long long>(g[5] - gpu_last[5]));
+        Say(text);
+        std::memcpy(kernel_last, k, sizeof k);
+        std::memcpy(gpu_last, g, sizeof g);
+      }
+      // Slow for 20 s in a row (after the first 30 s, which include loading): a thread report,
+      // at most 3 per run and one per minute.
+      const bool slow = stats.fps < 15 && now - start > std::chrono::seconds(30);
+      slow_windows = slow ? slow_windows + 1 : 0;
+      if (slow_windows >= 2 && slow_reports < 3 && now >= next_slow_report) {
+        ++slow_reports;
+        next_slow_report = now + std::chrono::seconds(60);
+        Say("  Play: slow for 20 s (" + std::to_string(static_cast<int>(stats.fps)) + " fps): slow report");
+        LogAllThreadStacks();
+      }
     }
   }
   Say("  Play: the game ended (exit reason " + std::to_string(exit_reason.load()) + ")");
@@ -1033,6 +1102,10 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
     // every shader and pipeline converted for Metal is saved there and built again at the next
     // start, so each one stutters only the first time it is ever seen.
     const std::filesystem::path cache = root / "cache";
+    // Shell 0.1.28 (patch 0022): copy a group of GPU memory exports back as soon as the group
+    // ends, so the game reads them in the same frame (0.1.26 copied them only at the GPU wait and
+    // the frame's end: fast, but wrong colours). "frame" restores 0.1.26's behaviour.
+    setenv("NFSMW_EXPORT_FLUSH", "batch", 1);
     std::filesystem::create_directories(cache, error);
     // Settings named before their module registers them wait for it (SettingsRegistry::Register).
     const std::vector<std::string> args = {"--app.root=" + root.string(),

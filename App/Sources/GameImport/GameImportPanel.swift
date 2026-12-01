@@ -60,11 +60,16 @@ struct GameImportPanel: View {
             .buttonStyle(.bordered)
             .disabled(library.busy)
             if library.hasGame {
-                Button("▶ Play") { library.play() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(library.busy)
-                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app.")
+                HStack {
+                    Button("▶ Play") { library.play() }
+                        .buttonStyle(.borderedProminent)
+                    Button("▶ Play (old drawing)") { library.play(oldDrawing: true) }
+                        .buttonStyle(.bordered)
+                }
+                .disabled(library.busy)
+                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the new drawing (faster on the iPad GPU); Play (old drawing) is 0.1.31's, if the new one shows a wrong picture.")
                     .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("This app has no game code. Build your personal app once from your own copy: tap Export game code, then follow Kit/README.md on the project page. The game code never goes into the public app.")
                     .font(.caption2)

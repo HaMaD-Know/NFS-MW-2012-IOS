@@ -1,0 +1,33 @@
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 2165069..11bee36 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -51,7 +51,8 @@ namespace rex::gpu {
+  * transfer passes, 11 full GPU waits; patch 0026: 12 draws, 13 render passes, 14 real render
+  * target transfers, 15 microseconds replaying command buffers, 16 microseconds in vkQueueSubmit,
+  * 17 submissions, 18 microseconds blocked on GPU fences, 19 export copies at once, 20 export
+- * copies after the delay, 21 export copies that ended the wait.
++ * copies after the delay, 21 export copies that ended the wait; patch 0027: 22 render target
++ * path (0 host render targets, 1 fragment shader interlock).
+  */
+ inline std::atomic<uint64_t> diag_gpu_counters[24];
+ 
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 03b1bcb..34985f6 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -438,6 +438,14 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
+     Shutdown();
+     return false;
+   }
++  // iOS patch 0027: which path is used, for the iPad shell's log.
++  diag_gpu_counters[22].store(GetPath() == Path::kPixelShaderInterlock ? 1 : 0,
++                              std::memory_order_relaxed);
++  REXGPU_WARN("VulkanRenderTargetCache: render target path {} (requested '{}', interlock {})",
++              GetPath() == Path::kPixelShaderInterlock ? "fragment shader interlock"
++                                                       : "host render targets",
++              command_processor_.GetVulkanSettings().render_target_path.Get(),
++              fsi_path_supported ? "supported" : "not supported");
+   if (GetPath() == Path::kPixelShaderInterlock) {
+     edram_buffer_usage_ = EDRAMBufferUsage::kFragmentReadWrite;
+   } else {

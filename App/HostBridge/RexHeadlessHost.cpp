@@ -62,6 +62,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>  // shell 0.1.32: getenv
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1078,9 +1079,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
                       "  Play: last 10 s timers: draws %llu, render passes %llu, real render target "
                       "transfers %llu, preparing GPU work %.0f ms, sending %.0f ms (%llu submissions), "
                       "waiting for GPU %.0f ms; export copies at once %llu, after 2 ms %llu, "
-                      "ended the wait %llu",
+                      "ended the wait %llu; drawing: %s",
                       d(12), d(13), d(14), d(15) / 1e3, d(16) / 1e3, d(17), d(18) / 1e3, d(19), d(20),
-                      d(21));
+                      d(21), g[22] ? "interlock (new)" : "render targets (old)");
         Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
@@ -1100,6 +1101,13 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   Say("  Play: the game ended (exit reason " + std::to_string(exit_reason.load()) + ")");
   title.Unload();
   return true;
+}
+
+// Shell 0.1.32: "fsi" (fragment shader interlock, the default) or "fbo" (host render targets),
+// from NFSMW_RENDER_PATH, which the app sets from the Play button used.
+const char *RenderPath() {
+  const char *wanted = std::getenv("NFSMW_RENDER_PATH");
+  return wanted && std::string(wanted) == "fbo" ? "fbo" : "fsi";
 }
 
 int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char *code_text) {
@@ -1129,6 +1137,9 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
     // wait and the swap), now merging only the bytes the GPU changed (patch 0024).
     setenv("NFSMW_EXPORT_FLUSH", "frame", 1);
     std::filesystem::create_directories(cache, error);
+    Say(std::string("  Play: drawing requested: ") +
+        (std::string(RenderPath()) == "fsi" ? "fragment shader interlock (new)"
+                                            : "host render targets (old)"));
     // Settings named before their module registers them wait for it (SettingsRegistry::Register).
     const std::vector<std::string> args = {"--app.root=" + root.string(),
                                            "--app.cache_root=" + cache.string(),
@@ -1160,6 +1171,16 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
                                            // moment) instead of held back: 0.1.29 froze the
                                            // picture for 1-34 s while the game kept running.
                                            "--gpu.vulkan.async_skip_incomplete_frames=false",
+                                           // Shell 0.1.32: the render target path. 0.1.31's timers
+                                           // in the open world: ~6,000 draws and ~800 render passes
+                                           // a frame with host render targets, the iPad GPU busy
+                                           // ~110 ms a frame (7.6 s of 10 s waiting for it). The
+                                           // fragment shader interlock path draws into one EDRAM
+                                           // buffer (Metal raster order groups) with no render pass
+                                           // per render target change. "▶ Play (old drawing)" sets
+                                           // NFSMW_RENDER_PATH=fbo for the host render targets.
+                                           std::string("--gpu.vulkan.render_target_path=") +
+                                               RenderPath(),
                                            };
     int ok = 0;
     {

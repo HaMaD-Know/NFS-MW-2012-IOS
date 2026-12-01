@@ -232,7 +232,9 @@ final class GameLibrary: ObservableObject {
     /// Starts the game: the launcher from Documents/Export (default.xex exported with "Export game
     /// code"), every other file straight from the chosen disc image. Main thread, as UIKit
     /// requires for the game's window; returns when the game ends.
-    func play() {
+    /// oldDrawing: ReXGlue's host render targets (0.1.31 and earlier) instead of the fragment
+    /// shader interlock path that 0.1.32 uses by default.
+    func play(oldDrawing: Bool = false) {
         refreshTestManifest()
         guard sourceIsImage, let url = resolveBookmark() else {
             publish(.noGame, title: "Choose the disc image first",
@@ -254,6 +256,8 @@ final class GameLibrary: ObservableObject {
         selftest_set_frameworks_dir(Bundle.main.privateFrameworksPath ?? "")
         selftest_set_documents_dir(documents.path)
         setenv("MVK_CONFIG_LOG_LEVEL", "2", 1)
+        setenv("NFSMW_RENDER_PATH", oldDrawing ? "fbo" : "fsi", 1)
+        log("Play: \(oldDrawing ? "old drawing (render targets)" : "new drawing (interlock)")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.
         crashlog_set_rexglue_logs(documents.appendingPathComponent("rexglue/logs").path)

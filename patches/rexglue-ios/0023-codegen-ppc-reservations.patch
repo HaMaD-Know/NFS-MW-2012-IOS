@@ -1,0 +1,147 @@
+diff --git a/include/rex/ppc/recompiled_code.h b/include/rex/ppc/recompiled_code.h
+index 5999547..3ed095a 100644
+--- a/include/rex/ppc/recompiled_code.h
++++ b/include/rex/ppc/recompiled_code.h
+@@ -33,6 +33,17 @@ namespace rex::ppc {
+  */
+ REX_PPC_API PPCFunc* ResolveFunction(u32 guest_address);
+ 
++/**
++ * iOS patch 0023: PowerPC reservations. ReserveLoad is lwarx/ldarx (returns the word as stored,
++ * big endian) and records the reservation for the calling thread; StoreConditional is
++ * stwcx./stdcx.: it stores and returns true only when no other store conditional succeeded in
++ * the same 128-byte granule since, and the word still equals expected.
++ */
++REX_PPC_API u32 ReserveLoad(u32* host, u32 guest_address);
++REX_PPC_API u64 ReserveLoad(u64* host, u32 guest_address);
++REX_PPC_API bool StoreConditional(u32* host, u32 guest_address, u32 expected, u32 value);
++REX_PPC_API bool StoreConditional(u64* host, u32 guest_address, u64 expected, u64 value);
++
+ /** Logs a trap instruction of generated code. Execution continues. */
+ REX_PPC_API void Trap(PPCContext& ctx, u8* base, u16 trap_type);
+ 
+diff --git a/src/codegen/builder/memory.cpp b/src/codegen/builder/memory.cpp
+index 6b2949f..a65099c 100644
+--- a/src/codegen/builder/memory.cpp
++++ b/src/codegen/builder/memory.cpp
+@@ -62,8 +62,9 @@ void EmitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, const char
+   if (ctx.insn.operands[1] != 0)
+     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[1]));
+   ctx.Println("{}.u32;", ctx.R(ctx.insn.operands[2]));
+-  ctx.Println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.Reserved(), reserved_field, ptr_type,
+-              ctx.EA());
++  // iOS patch 0023: the runtime records the granule's version with the reservation.
++  ctx.Println("\t{}.{} = rex::ppc::ReserveLoad(reinterpret_cast<{}*>(REX_RAW_ADDR({})), {});",
++              ctx.Reserved(), reserved_field, ptr_type, ctx.EA(), ctx.EA());
+   ctx.Println("\t{}.u64 = {}({}.{});", ctx.R(ctx.insn.operands[0]), bswap_func, ctx.Reserved(),
+               reserved_field);
+ }
+@@ -77,12 +78,13 @@ void EmitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type, const
+   ctx.Println("{}.u32;", ctx.R(ctx.insn.operands[2]));
+   ctx.Println("\t{}.lt = 0;", ctx.CR(0));
+   ctx.Println("\t{}.gt = 0;", ctx.CR(0));
++  // iOS patch 0023: succeeds only when no other store conditional hit the granule since the
++  // load reserved (as on the Xbox 360), and the value still matches.
+   ctx.Println(
+-      "\t{}.eq = reinterpret_cast<std::atomic<{}>*>(REX_RAW_ADDR({}))"
+-      "->compare_exchange_strong({}.{}, {}({}.{}), "
+-      "std::memory_order_acq_rel, std::memory_order_acquire);",
+-      ctx.CR(0), ptr_type, ctx.EA(), ctx.Reserved(), field, bswap_func, ctx.R(ctx.insn.operands[0]),
+-      field);
++      "\t{}.eq = rex::ppc::StoreConditional(reinterpret_cast<{}*>(REX_RAW_ADDR({})), {}, {}.{}, "
++      "{}({}.{}));",
++      ctx.CR(0), ptr_type, ctx.EA(), ctx.EA(), ctx.Reserved(), field, bswap_func,
++      ctx.R(ctx.insn.operands[0]), field);
+ }
+ 
+ /** Emits a D-form sign extending load, `rD = sign_extend(LOAD(rA + d))`. */
+diff --git a/src/ppc/dispatch.cpp b/src/ppc/dispatch.cpp
+index 83984f7..5587c53 100644
+--- a/src/ppc/dispatch.cpp
++++ b/src/ppc/dispatch.cpp
+@@ -1,8 +1,10 @@
++#include <atomic>  // iOS patch 0023
+ #include <csetjmp>
+ #include <cstdlib>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
++#include <thread>  // iOS patch 0023
+ #include <unordered_map>
+ 
+ #include <rex/logging/log_category.h>
+@@ -53,6 +55,74 @@ void LongJump(u32 address, int value) {
+   std::abort();
+ }
+ 
++namespace {
++
++// iOS patch 0023: reservation granules (128 bytes, as on the Xenon) hashed into stripes, each
++// with a small spin lock and a version incremented by every successful store conditional.
++constexpr u32 kReservationStripes = 4096;
++struct alignas(64) ReservationStripe {
++  std::atomic<u32> lock{0};
++  u32 version = 0;
++};
++ReservationStripe g_reservation_stripes[kReservationStripes];
++struct Reservation {
++  u32 address = 0xFFFFFFFFu;
++  u32 version = 0;
++};
++thread_local Reservation t_reservation;
++
++ReservationStripe& StripeOf(u32 guest_address) {
++  return g_reservation_stripes[(guest_address >> 7) & (kReservationStripes - 1)];
++}
++
++struct StripeLock {
++  ReservationStripe& stripe;
++  explicit StripeLock(ReservationStripe& s) : stripe(s) {
++    for (u32 spins = 0; stripe.lock.exchange(1, std::memory_order_acquire); ++spins) {
++      while (stripe.lock.load(std::memory_order_relaxed)) {
++        if (++spins > 64) std::this_thread::yield();
++      }
++    }
++  }
++  ~StripeLock() { stripe.lock.store(0, std::memory_order_release); }
++};
++
++template <typename T>
++T ReserveLoadImpl(T* host, u32 guest_address) {
++  ReservationStripe& stripe = StripeOf(guest_address);
++  StripeLock lock(stripe);
++  t_reservation = {guest_address, stripe.version};
++  return reinterpret_cast<std::atomic<T>*>(host)->load(std::memory_order_acquire);
++}
++
++template <typename T>
++bool StoreConditionalImpl(T* host, u32 guest_address, T expected, T value) {
++  ReservationStripe& stripe = StripeOf(guest_address);
++  StripeLock lock(stripe);
++  const Reservation held = t_reservation;
++  t_reservation.address = 0xFFFFFFFFu;  // a store conditional always ends the reservation
++  if (held.address != guest_address || held.version != stripe.version) {
++    return false;
++  }
++  if (!reinterpret_cast<std::atomic<T>*>(host)->compare_exchange_strong(
++          expected, value, std::memory_order_acq_rel, std::memory_order_acquire)) {
++    return false;
++  }
++  ++stripe.version;
++  return true;
++}
++
++}  // namespace
++
++u32 ReserveLoad(u32* host, u32 guest_address) { return ReserveLoadImpl(host, guest_address); }
++u64 ReserveLoad(u64* host, u32 guest_address) { return ReserveLoadImpl(host, guest_address); }
++bool StoreConditional(u32* host, u32 guest_address, u32 expected, u32 value) {
++  return StoreConditionalImpl(host, guest_address, expected, value);
++}
++bool StoreConditional(u64* host, u32 guest_address, u64 expected, u64 value) {
++  return StoreConditionalImpl(host, guest_address, expected, value);
++}
++
+ void UnimplementedInstruction(const char* opcode) {
+   throw std::runtime_error(std::string("Unimplemented PPC instruction: ") + opcode);
+ }

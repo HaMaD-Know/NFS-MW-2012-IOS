@@ -232,9 +232,9 @@ final class GameLibrary: ObservableObject {
     /// Starts the game: the launcher from Documents/Export (default.xex exported with "Export game
     /// code"), every other file straight from the chosen disc image. Main thread, as UIKit
     /// requires for the game's window; returns when the game ends.
-    /// oldDrawing: ReXGlue's host render targets (0.1.31 and earlier) instead of the fragment
-    /// shader interlock path that 0.1.32 uses by default.
-    func play(oldDrawing: Bool = false) {
+    /// noTrim: render passes keep their full size (0.1.31's drawing) instead of 0.1.33's
+    /// trimming to the rows the draws use (patch 0028).
+    func play(noTrim: Bool = false) {
         refreshTestManifest()
         guard sourceIsImage, let url = resolveBookmark() else {
             publish(.noGame, title: "Choose the disc image first",
@@ -256,8 +256,9 @@ final class GameLibrary: ObservableObject {
         selftest_set_frameworks_dir(Bundle.main.privateFrameworksPath ?? "")
         selftest_set_documents_dir(documents.path)
         setenv("MVK_CONFIG_LOG_LEVEL", "2", 1)
-        setenv("NFSMW_RENDER_PATH", oldDrawing ? "fbo" : "fsi", 1)
-        log("Play: \(oldDrawing ? "old drawing (render targets)" : "new drawing (interlock)")")
+        setenv("NFSMW_RENDER_PATH", "fbo", 1)
+        setenv("NFSMW_RENDER_AREA_TRIM", noTrim ? "0" : "1", 1)
+        log("Play: \(noTrim ? "render pass trimming off (0.1.31 drawing)" : "render pass trimming on")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.
         crashlog_set_rexglue_logs(documents.appendingPathComponent("rexglue/logs").path)

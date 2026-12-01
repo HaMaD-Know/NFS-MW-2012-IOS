@@ -63,11 +63,11 @@ struct GameImportPanel: View {
                 HStack {
                     Button("▶ Play") { library.play() }
                         .buttonStyle(.borderedProminent)
-                    Button("▶ Play (old drawing)") { library.play(oldDrawing: true) }
+                    Button("▶ Play (no trim)") { library.play(noTrim: true) }
                         .buttonStyle(.bordered)
                 }
                 .disabled(library.busy)
-                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the new drawing (faster on the iPad GPU); Play (old drawing) is 0.1.31's, if the new one shows a wrong picture.")
+                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play draws only the part of each picture the game uses (faster on the iPad GPU); Play (no trim) draws like 0.1.31, if Play shows a wrong picture.")
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)
             } else {

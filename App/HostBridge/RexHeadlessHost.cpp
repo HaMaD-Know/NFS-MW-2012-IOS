@@ -1001,7 +1001,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
         ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
   }
-  uint64_t kernel_last[5] = {}, gpu_last[12] = {};
+  uint64_t kernel_last[5] = {}, gpu_last[24] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
   if (gpu_counters) gpu_counters(gpu_last, 12);
   int slow_windows = 0;
@@ -1045,9 +1045,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
       Say(text);
       longest_gap_ms = 0;
       if (kernel_counters && gpu_counters) {
-        uint64_t k[5] = {}, g[12] = {};
+        uint64_t k[5] = {}, g[24] = {};
         kernel_counters(k, 5);
-        gpu_counters(g, 12);
+        gpu_counters(g, 24);
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
                       "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
@@ -1064,12 +1064,23 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         // Shell 0.1.30 (patch 0025): what the GPU spent the 10 s on.
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s GPU: pipelines created %llu (%.0f ms), frames with "
-                      "placeholders %llu, resolves %llu, render target transfers %llu, full GPU waits %llu",
+                      "placeholders %llu, resolves %llu, render target updates %llu, full GPU waits %llu",
                       static_cast<unsigned long long>(g[6] - gpu_last[6]), (g[7] - gpu_last[7]) / 1e3,
                       static_cast<unsigned long long>(g[8] - gpu_last[8]),
                       static_cast<unsigned long long>(g[9] - gpu_last[9]),
                       static_cast<unsigned long long>(g[10] - gpu_last[10]),
                       static_cast<unsigned long long>(g[11] - gpu_last[11]));
+        Say(text);
+        // Shell 0.1.31 (patch 0026): where a frame's time goes (preparing and sending GPU work vs
+        // waiting for the GPU) and which export copies a memory wait needed.
+        const auto d = [&](int i) { return static_cast<unsigned long long>(g[i] - gpu_last[i]); };
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s timers: draws %llu, render passes %llu, real render target "
+                      "transfers %llu, preparing GPU work %.0f ms, sending %.0f ms (%llu submissions), "
+                      "waiting for GPU %.0f ms; export copies at once %llu, after 2 ms %llu, "
+                      "ended the wait %llu",
+                      d(12), d(13), d(14), d(15) / 1e3, d(16) / 1e3, d(17), d(18) / 1e3, d(19), d(20),
+                      d(21));
         Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);

@@ -1,0 +1,116 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 80b250b..92843d9 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3442,6 +3442,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       GetVulkanDevice()->GetProperties();
+ 
+   memexport_ranges_.clear();
++  draw_export_snapshots_.clear();  // iOS patch 0024
+ 
+   auto vertex_shader = static_cast<VulkanShader*>(GetActiveVertexShader());
+   if (!vertex_shader) {
+@@ -3793,6 +3794,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+                   "shared memory",
+                   memexport_range_base_bytes, memexport_range.size_bytes);
+     }
++    // iOS patch 0024: what the GPU now has in this range (it was just uploaded), to copy back
++    // later only the bytes the GPU changes.
++    draw_export_snapshots_.emplace_back();
++    if (const u8* now = GetPhysicalForRead<u8>(physical_memory_, memexport_range_base_bytes,
++                                                memexport_range.size_bytes)) {
++      draw_export_snapshots_.back().assign(now, now + memexport_range.size_bytes);
++    }
+     memexport_extent_start = std::min(memexport_extent_start, memexport_range_base_bytes);
+     memexport_extent_end =
+         std::max(memexport_extent_end, memexport_range_base_bytes + memexport_range.size_bytes);
+@@ -3904,7 +3912,24 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       // previous export: NFS Most Wanted 2012 waited forever on such a flag).
+       large_resolve_ranges_[large_resolve_next_++ % 256] = {
+           memexport_range.base_address_dwords << 2, memexport_range.size_bytes};
+-      pending_memexport_ranges_.push_back(memexport_range);  // iOS patch 0021
++      // iOS patch 0021/0024: one pending copy per range, with its first draw's snapshot.
++      {
++        const size_t index = static_cast<size_t>(&memexport_range - memexport_ranges_.data());
++        bool known = false;
++        for (const draw_state::MemExportRange& pending : pending_memexport_ranges_) {
++          if (pending.base_address_dwords == memexport_range.base_address_dwords &&
++              pending.size_bytes == memexport_range.size_bytes) {
++            known = true;
++            break;
++          }
++        }
++        if (!known) {
++          pending_memexport_ranges_.push_back(memexport_range);
++          pending_memexport_snapshots_.push_back(
++              index < draw_export_snapshots_.size() ? std::move(draw_export_snapshots_[index])
++                                                    : std::vector<u8>());
++        }
++      }
+     }
+   } else if (memexport_writes_possible) {
+     // Stream constants may be invalid or dynamic, so invalidation covers unknown destinations.
+@@ -4545,6 +4570,7 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+       REXGPU_WARN("FlushPendingGpuWrites failed: {}", reason);
+     }
+     pending_memexport_ranges_.clear();
++  pending_memexport_snapshots_.clear();  // iOS patch 0024
+     return false;
+   };
+   u32 total_size = 0;
+@@ -4554,6 +4580,7 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   const auto diag_start = std::chrono::steady_clock::now();  // iOS patch 0022
+   if (!total_size) {
+     pending_memexport_ranges_.clear();
++  pending_memexport_snapshots_.clear();  // iOS patch 0024
+     return false;
+   }
+   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+@@ -4605,10 +4632,22 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   mapped_range.size = VK_WHOLE_SIZE;
+   dfn.vkInvalidateMappedMemoryRanges(device, 1, &mapped_range);
+   const u8* bytes = reinterpret_cast<const u8*>(mapping);
+-  for (const draw_state::MemExportRange& range : pending_memexport_ranges_) {
++  for (size_t i = 0; i < pending_memexport_ranges_.size(); ++i) {
++    const draw_state::MemExportRange& range = pending_memexport_ranges_[i];
+     if (u8* destination =
+             GetPhysicalForWrite(physical_memory_, range.base_address_dwords << 2, range.size_bytes)) {
+-      std::memcpy(destination, bytes, range.size_bytes);
++      // iOS patch 0024: only the bytes the GPU changed since the range was uploaded; the CPU's
++      // later writes to the rest of the range stay.
++      const std::vector<u8>& before = pending_memexport_snapshots_[i];
++      if (before.size() == range.size_bytes) {
++        for (u32 k = 0; k < range.size_bytes; ++k) {
++          if (bytes[k] != before[k]) {
++            destination[k] = bytes[k];
++          }
++        }
++      } else {
++        std::memcpy(destination, bytes, range.size_bytes);
++      }
+     }
+     bytes += range.size_bytes;
+   }
+@@ -4627,6 +4666,7 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+                 pending_memexport_ranges_.size(), total_size);
+   }
+   pending_memexport_ranges_.clear();
++  pending_memexport_snapshots_.clear();  // iOS patch 0024
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 0bbe06f..e58ca9d 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -457,6 +457,10 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // WAIT_REG_MEM waits on memory and at each swap (instead of after every export draw).
+   bool FlushPendingGpuWrites() override;
+   std::vector<draw_state::MemExportRange> pending_memexport_ranges_;
++  // iOS patch 0024: guest memory of each pending range right after its upload, and of the
++  // current draw's export ranges.
++  std::vector<std::vector<u8>> pending_memexport_snapshots_;
++  std::vector<std::vector<u8>> draw_export_snapshots_;
+   struct LargeResolveRange {
+     u32 address = 0;
+     u32 length = 0;

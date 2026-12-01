@@ -1102,10 +1102,11 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
     // every shader and pipeline converted for Metal is saved there and built again at the next
     // start, so each one stutters only the first time it is ever seen.
     const std::filesystem::path cache = root / "cache";
-    // Shell 0.1.28 (patch 0022): copy a group of GPU memory exports back as soon as the group
-    // ends, so the game reads them in the same frame (0.1.26 copied them only at the GPU wait and
-    // the frame's end: fast, but wrong colours). "frame" restores 0.1.26's behaviour.
-    setenv("NFSMW_EXPORT_FLUSH", "batch", 1);
+    // Export copy-back timing (patch 0022). Shell 0.1.28 used "batch" (copy after each group of
+    // export draws): 228-246 copies per 10 s while driving, 7.4-8.3 s of every 10 s spent
+    // waiting for them, 1-7 fps. Shell 0.1.29 goes back to 0.1.26's once per frame (at the GPU
+    // wait and the swap), now merging only the bytes the GPU changed (patch 0024).
+    setenv("NFSMW_EXPORT_FLUSH", "frame", 1);
     std::filesystem::create_directories(cache, error);
     // Settings named before their module registers them wait for it (SettingsRegistry::Register).
     const std::vector<std::string> args = {"--app.root=" + root.string(),

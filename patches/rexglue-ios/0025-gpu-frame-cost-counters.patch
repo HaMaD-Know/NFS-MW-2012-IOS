@@ -1,0 +1,104 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index d3781d2..d525eac 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -1650,7 +1650,7 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+ 
+ // iOS patch 0022: lets the iPad shell read the GPU counters.
+ extern "C" __attribute__((visibility("default"))) void rex_diag_gpu_counters(uint64_t* out, int count) {
+-  for (int i = 0; i < count && i < 6; ++i) {
++  for (int i = 0; i < count && i < 12; ++i) {
+     out[i] = rex::gpu::diag_gpu_counters[i].load(std::memory_order_relaxed);
+   }
+ }
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 657a175..28923f6 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -46,9 +46,11 @@ namespace rex::gpu {
+ /**
+  * iOS patch 0022: counters for the iPad shell's diagnostics (read with rex_diag_gpu_counters).
+  * 0 export copies, 1 bytes copied, 2 microseconds copying, 3 memory waits (WAIT_REG_MEM on
+- * memory), 4 microseconds in them, 5 hang breaker uses.
++ * memory), 4 microseconds in them, 5 hang breaker uses; patch 0025: 6 pipelines created, 7
++ * microseconds creating them, 8 frames with placeholder pipelines, 9 resolves, 10 render target
++ * transfer passes, 11 full GPU waits.
+  */
+-inline std::atomic<uint64_t> diag_gpu_counters[6];
++inline std::atomic<uint64_t> diag_gpu_counters[12];
+ 
+ class XenosGraphicsDriverBase;
+ class XenosSettings;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 92843d9..ff60818 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -2157,6 +2157,9 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+     return;
+   }
+ 
++  if (frame_used_async_placeholder_pipeline_) {  // iOS patch 0025
++    diag_gpu_counters[8].fetch_add(1, std::memory_order_relaxed);
++  }
+   bool skip_present_due_async_placeholder =
+       GetXenosSettings().async_shader_compilation.Get() &&
+       GetVulkanSettings().async_skip_incomplete_frames.Get() &&
+@@ -4157,6 +4160,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size)
+ }
+ 
+ bool VulkanCommandProcessor::IssueCopy() {
++  diag_gpu_counters[9].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0025
+ #if REXGPU_FINE_GRAINED_DRAW_SCOPES
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index e58ca9d..cfba45a 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -441,6 +441,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+    */
+   bool EndSubmission(bool is_swap);
+   bool AwaitAllQueueOperationsCompletion() {
++    diag_gpu_counters[11].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0025
+     CheckSubmissionFenceAndDeviceLoss(GetCurrentSubmission());
+     return !submission_open_ && submissions_in_flight_fences_.empty();
+   }
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index d476c48..641fab3 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <chrono>  // iOS patch 0025
+ #include <algorithm>
+ 
+ #ifndef XXH_INLINE_ALL
+@@ -3079,8 +3080,14 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+   VkPipeline pipeline;
++  const auto diag_start = std::chrono::steady_clock::now();  // iOS patch 0025
+   VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+                                                          &pipeline_create_info, nullptr, &pipeline);
++  diag_gpu_counters[6].fetch_add(1, std::memory_order_relaxed);
++  diag_gpu_counters[7].fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
++                                     std::chrono::steady_clock::now() - diag_start)
++                                     .count(),
++                                 std::memory_order_relaxed);
+   if (create_result != VK_SUCCESS) {
+     u64 ps_hash = creation_arguments.pixel_shader
+                       ? creation_arguments.pixel_shader->GetShader().GetUcodeDataHash()
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 388026e..cf3670a 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -4159,6 +4159,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+     const u64* render_target_resolve_clear_values,
+     const Transfer::Rectangle* resolve_clear_rectangle) {
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
++  diag_gpu_counters[10].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0025
+ 
+   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   u64 current_submission = command_processor_.GetCurrentSubmission();

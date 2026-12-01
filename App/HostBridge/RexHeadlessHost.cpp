@@ -1001,9 +1001,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
         ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
   }
-  uint64_t kernel_last[5] = {}, gpu_last[6] = {};
+  uint64_t kernel_last[5] = {}, gpu_last[12] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
-  if (gpu_counters) gpu_counters(gpu_last, 6);
+  if (gpu_counters) gpu_counters(gpu_last, 12);
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1045,9 +1045,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
       Say(text);
       longest_gap_ms = 0;
       if (kernel_counters && gpu_counters) {
-        uint64_t k[5] = {}, g[6] = {};
+        uint64_t k[5] = {}, g[12] = {};
         kernel_counters(k, 5);
-        gpu_counters(g, 6);
+        gpu_counters(g, 12);
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
                       "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
@@ -1060,6 +1060,16 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
                       static_cast<unsigned long long>((g[1] - gpu_last[1]) / 1024), (g[2] - gpu_last[2]) / 1e3,
                       static_cast<unsigned long long>(g[3] - gpu_last[3]), (g[4] - gpu_last[4]) / 1e3,
                       static_cast<unsigned long long>(g[5] - gpu_last[5]));
+        Say(text);
+        // Shell 0.1.30 (patch 0025): what the GPU spent the 10 s on.
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s GPU: pipelines created %llu (%.0f ms), frames with "
+                      "placeholders %llu, resolves %llu, render target transfers %llu, full GPU waits %llu",
+                      static_cast<unsigned long long>(g[6] - gpu_last[6]), (g[7] - gpu_last[7]) / 1e3,
+                      static_cast<unsigned long long>(g[8] - gpu_last[8]),
+                      static_cast<unsigned long long>(g[9] - gpu_last[9]),
+                      static_cast<unsigned long long>(g[10] - gpu_last[10]),
+                      static_cast<unsigned long long>(g[11] - gpu_last[11]));
         Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
@@ -1134,6 +1144,11 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
                                            // copy in one batch when a WAIT_REG_MEM waits on memory
                                            // and once a frame at the swap.
                                            "--gpu.xenos.readback_memexport=false",
+                                           // Shell 0.1.30: frames drawn while a new shader still
+                                           // compiles are shown (some objects missing for a
+                                           // moment) instead of held back: 0.1.29 froze the
+                                           // picture for 1-34 s while the game kept running.
+                                           "--gpu.vulkan.async_skip_incomplete_frames=false",
                                            };
     int ok = 0;
     {

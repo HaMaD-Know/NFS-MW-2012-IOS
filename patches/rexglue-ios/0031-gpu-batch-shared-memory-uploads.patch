@@ -1,0 +1,140 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index f73a48c..10a27ec 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -1678,7 +1678,7 @@ extern "C" __attribute__((visibility("default"))) void rex_diag_set_skip_mode(in
+ 
+ // iOS patch 0022: lets the iPad shell read the GPU counters.
+ extern "C" __attribute__((visibility("default"))) void rex_diag_gpu_counters(uint64_t* out, int count) {
+-  for (int i = 0; i < count && i < 28; ++i) {
++  for (int i = 0; i < count && i < 32; ++i) {
+     out[i] = rex::gpu::diag_gpu_counters[i].load(std::memory_order_relaxed);
+   }
+ }
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 398e109..2c15cdf 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -53,11 +53,13 @@ namespace rex::gpu {
+  * 17 submissions, 18 microseconds blocked on GPU fences, 19 export copies at once, 20 export
+  * copies after the delay, 21 export copies that ended the wait; patch 0027: 22 render target
+  * path (0 host render targets, 1 fragment shader interlock); patch 0028: 23 render pass area
+- * before trimming (kilopixels), 24 after.
++ * before trimming (kilopixels), 24 after; patch 0031: 28 uploads, 29 pages uploaded, 30 pages
++ * added by upload batching.
+  */
+-inline std::atomic<uint64_t> diag_gpu_counters[28];
++inline std::atomic<uint64_t> diag_gpu_counters[32];
+ // iOS patch 0029/0030: speed test, the GPU work left out (0 none, 1 pixels of draws, 2 draw
+-// commands, 3 draws, 4 render target transfers, 5 resolves; export draws always run);
++// commands, 3 draws, 4 render target transfers, 5 resolves, 6 upload batching (patch 0031);
++// export draws always run);
+ // counters 25 pipeline barriers, 26 buffer copies, 27 dispatches (patch 0030).
+ inline std::atomic<int> diag_skip_mode{0};
+ 
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 7db4abe..28f1fa7 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -9,6 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <bit>  // iOS patch 0031
++#include <cstdlib>  // iOS patch 0031
++#include "gpu/xenos/command_processor.h"  // iOS patch 0031: diagnostics counters
+ #include <algorithm>
+ #include <cstring>
+ #include <memory>
+@@ -442,6 +445,77 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     return true;
+   }
+ 
++  // iOS patch 0031: also upload the other pages draws have used that the CPU changed since.
++  {
++    static const bool batch_allowed = [] {
++      const char* v = std::getenv("NFSMW_UPLOAD_BATCH");
++      return !(v && v[0] == '0');
++    }();
++    auto lock = AcquireLock();
++    const size_t blocks = system_page_flags_valid_.size();
++    if (system_page_flags_used_.size() != blocks) {
++      system_page_flags_used_.assign(blocks, 0);
++    }
++    upload_batch_pages_.assign(blocks, 0);
++    auto set_pages = [](std::vector<u64>& bits, u32 page, u32 count) {
++      while (count) {
++        const u32 bit = page & 63;
++        const u32 n = std::min<u32>(count, 64 - bit);
++        const u64 mask = n == 64 ? ~u64(0) : ((u64(1) << n) - 1) << bit;
++        bits[page >> 6] |= mask;
++        page += n;
++        count -= n;
++      }
++    };
++    for (const std::pair<u32, u32>& range : upload_ranges_) {
++      set_pages(system_page_flags_used_, range.first, range.second);
++      set_pages(upload_batch_pages_, range.first, range.second);
++    }
++    u64 added = 0;
++    if (batch_allowed && diag_skip_mode.load(std::memory_order_relaxed) != 6) {
++      u32 budget = (u32(32) << 20) >> page_size_log2_;
++      for (size_t i = 0; i < blocks && budget; ++i) {
++        const u64 extra =
++            system_page_flags_used_[i] & ~system_page_flags_valid_[i] & ~upload_batch_pages_[i];
++        if (!extra) {
++          continue;
++        }
++        const u32 n = static_cast<u32>(std::popcount(extra));
++        if (n > budget) {
++          break;
++        }
++        upload_batch_pages_[i] |= extra;
++        budget -= n;
++        added += n;
++      }
++    }
++    if (added) {
++      upload_ranges_.clear();
++      u32 run_start = UINT32_MAX;
++      const u32 total_pages = static_cast<u32>(blocks << 6);
++      for (u32 page = 0; page <= total_pages; ++page) {
++        const bool on = page < total_pages &&
++                        ((upload_batch_pages_[page >> 6] >> (page & 63)) & 1);
++        if (on && run_start == UINT32_MAX) {
++          run_start = page;
++        } else if (!on && run_start != UINT32_MAX) {
++          upload_ranges_.emplace_back(run_start, page - run_start);
++          run_start = UINT32_MAX;
++        }
++        if (!on && page < total_pages && !upload_batch_pages_[page >> 6] && (page & 63) == 0) {
++          page += 63;  // an empty block
++        }
++      }
++    }
++    u64 pages = 0;
++    for (const std::pair<u32, u32>& range : upload_ranges_) {
++      pages += range.second;
++    }
++    diag_gpu_counters[28].fetch_add(1, std::memory_order_relaxed);
++    diag_gpu_counters[29].fetch_add(pages, std::memory_order_relaxed);
++    diag_gpu_counters[30].fetch_add(added, std::memory_order_relaxed);
++  }
++
+   return UploadRanges(upload_ranges_);
+ }
+ 
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 7ff20e2..9e62ebe 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -173,6 +173,9 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+ 
+   /** Pages whose buffer contents are in sync with guest memory. */
+   std::vector<u64> system_page_flags_valid_;
++  // iOS patch 0031: pages a draw has needed at least once, and scratch for the batch.
++  std::vector<u64> system_page_flags_used_;
++  std::vector<u64> upload_batch_pages_;
+   std::vector<u64> system_page_flags_valid_and_gpu_written_;
+   u32 num_system_page_flags_ = 0;
+ 

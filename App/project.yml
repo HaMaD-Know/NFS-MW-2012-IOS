@@ -26,8 +26,8 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: NFS MW Shell
-        CFBundleShortVersionString: "0.1.35"
-        CFBundleVersion: "45"
+        CFBundleShortVersionString: "0.1.36"
+        CFBundleVersion: "46"
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UIStatusBarHidden: true

@@ -1002,9 +1002,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
         ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
   }
-  uint64_t kernel_last[5] = {}, gpu_last[28] = {};
+  uint64_t kernel_last[5] = {}, gpu_last[32] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
-  if (gpu_counters) gpu_counters(gpu_last, 28);
+  if (gpu_counters) gpu_counters(gpu_last, 32);
   // Shell 0.1.34/0.1.35 (patches 0029, 0030): the speed test. With NFSMW_SPEED_TEST=1, after 60 s
   // of play each 20 s leaves out a part of the GPU work, in turn: none, the pixels of draws, the
   // draw commands (everything around them kept), whole draws. 0.1.34 found the draws cost the
@@ -1018,13 +1018,14 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
       }
       Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
-          " (from 60 s: 20 s each normal, no pixels, no draw commands, no draws; the picture is "
-          "wrong while a part is left out)");
+          " (from 60 s: 20 s normal, then 20 s without upload batching, in turn)");
     }
   }
   int skip_mode_now = 0;
-  static const char *const kSkipModeNames[] = {"normal", "draws without pixels",
-                                               "no draw commands (rest kept)", "no draws"};
+  // Shell 0.1.36: 0.1.35 split the draw cost (open world, ms of GPU per frame: normal ~115,
+  // without pixels ~64, without draw commands but everything around them ~42, no draws ~35).
+  // The speed test now compares patch 0031's upload batching on (mode 0) and off (mode 6).
+  static const char *const kSkipModeNames[] = {"normal", "", "", "", "", "", "upload batching off"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1066,9 +1067,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
       Say(text);
       longest_gap_ms = 0;
       if (kernel_counters && gpu_counters) {
-        uint64_t k[5] = {}, g[28] = {};
+        uint64_t k[5] = {}, g[32] = {};
         kernel_counters(k, 5);
-        gpu_counters(g, 28);
+        gpu_counters(g, 32);
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
                       "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
@@ -1111,9 +1112,16 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
               std::to_string(d(25)) + ", buffer copies " + std::to_string(d(26)) +
               ", dispatches " + std::to_string(d(27)));
           const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
-          skip_mode_now = played < 60 ? 0 : static_cast<int>(((played - 60) / 20) % 4);
+          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 6 : 0);
           set_skip_mode(skip_mode_now);
         }
+        // Shell 0.1.36 (patch 0031): uploads and what they cost in render passes. Pages are
+        // 16 KB on iOS.
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s uploads: %llu (%llu MB, %llu MB of it batched ahead), "
+                      "render passes %llu, barriers %llu, dispatches %llu",
+                      d(28), d(29) * 16 / 1024, d(30) * 16 / 1024, d(13), d(25), d(27));
+        Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
       }

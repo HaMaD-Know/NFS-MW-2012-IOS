@@ -142,6 +142,72 @@ is a **Metal backend for the emulated GPU** (keep ReXGlue's command processor, r
 Vulkan/MoltenVK/SPIR-V with direct Metal). That saves less (EDRAM and resolves stay) but is
 safer.
 
-## 7. Results of the first scan
+## 7. Results of the first scan (2026-12-02)
 
-(Filled in after the first private run.)
+Private run 46903874799 (`gpu-scan.yml`, tools dda679e), on the translation used for shell
+0.1.37. The scan took 10 s. Its self-test passed. Artifact `gpu-function-finder` (private, 14 days).
+Only addresses and counts are given here.
+
+**Size.** It read 56,004 translated functions (default.xex 642, hawaii.xex.dll 55,362). All GPU
+code is in hawaii.
+
+**Functions that touch the GPU directly (depth 0): 106.**
+- 82 build PM4 packet headers, 20 call kernel video functions, 8 write GPU registers.
+- 91 of the 106 are in one block of code, **0x89650000–0x8967FFFF** (192 KB): the game's copy
+  of the Xbox Direct3D library.
+- Including callers up to 4 levels, **188 functions are in that block** (depth 0: 91, 1: 46,
+  2: 29, 3: 18, 4: 4), about 22,600 instructions.
+- These are the **candidate Direct3D functions**.
+
+**The main ones**, ranked by call sites (places in the code that call them, not calls per frame):
+
+| Address | Depth | Call sites | What it looks like |
+|---|---:|---:|---|
+| 0x89668568 | 1 | 130 (77 callers) | central helper, most used (likely command-buffer space or state flush) |
+| 0x8966FF80 | 3 | 80 | widely used API function |
+| 0x89663C98 | 0 | 17 | writes EVENT_WRITE |
+| 0x896645A8 | 0 | 16 | **draw**: DRAW_INDX (+ events, tiling mask) |
+| 0x8966FBF0 | 0 | 13 | SET_CONSTANT2 + tiling masks (state or constants upload) |
+| 0x89664EC8 | 0 | 11 | **draw**: DRAW_INDX |
+| 0x89664AB0 | 0 | 8 | **draw**: DRAW_INDX |
+| 0x896675B0 | 0 | 7 | INDIRECT_BUFFER + a GPU register write (kicks the ring buffer) |
+| 0x89670040, 0x8966A7B0, 0x89667BD0 | 0 | 7, 6, 5 | WAIT_REG_MEM (GPU waits) |
+| 0x8967D850, 0x89669C48, 0x89674270 | 0 | 3, 2, 2 | DRAW_INDX_2 (draws with indices in the packet) |
+| 0x896688E8 | 0 | 2 | ME_INIT + VdInitializeRingBuffer (device start-up) |
+| 0x896662D0 | 0 | 2 | the only VdSwap call (present) |
+
+**Packet headers found (sites):** SET_BIN_MASK_LO/HI and SET_BIN_SELECT_LO/HI 58,
+IM_LOAD_IMMEDIATE 18 (shader loads), WAIT_REG_MEM 17, DRAW_INDX_2_BIN 16, EVENT_WRITE 14,
+SET_CONSTANT2 11, INVALIDATE_STATE 11, XE_SWAP 10, DRAW_INDX 7, DRAW_INDX_2 6, others ≤ 7.
+Video imports: VdSwap is called from **one** place. VdInitializeRingBuffer, VdGetSystemCommandBuffer,
+VdInitializeEngines and VdRetrainEDRAM are each called from 1–2 places.
+
+**Outside the Direct3D block: 15 functions with packet headers.** 5 are near 0x89840000–0x89860000
+(DRAW_INDX_2_BIN), 1 is at 0x8983FA88 (WAIT_REG_MEM), and 9 are at 0x89A8D000–0x89A8F000
+(XE_SWAP, DRAW_INDX_BIN, IM_STORE). Some of these may be false matches: constants that only
+look like packet headers. They must be checked (risk 3).
+
+**What this means:**
+- Good: the Direct3D library is one compact block, and draws go through only about 6 functions
+  (3 DRAW_INDX, 3 DRAW_INDX_2), with about 40 call sites in total. Present goes through one
+  VdSwap call. Hooking draws and present is therefore a small, clear set.
+- Bad: predicated tiling is used a lot (58 tiling-mask sites, 16 binned draws), so risk 6 is
+  real. Some packets are built outside the Direct3D block. Register-state writes (type-0
+  packets) and inlined state setters are not in this list, so the device structure layout
+  (risk 2) is still unknown.
+- Limits of the scan: it counts call sites, not calls per frame. Packet headers loaded from
+  data tables are not seen. Calls through function pointers are not followed.
+
+### Revised effort
+
+| Phase | Before | After the scan | iPad test rounds |
+|---|---|---|---|
+| A. Find the Direct3D layer | 1–2 weeks | about 1 week left: check the 15 outside functions, name the ~30 main ones | 0 |
+| B. Hook and log | 2–3 weeks | 2 weeks (small draw/present set) | 2–4 |
+| C. First frame in Metal | 4–8 weeks | 4–8 weeks (shaders and formats are unchanged) | 8–15 |
+| D. Each effect | 2–4 months | 2–4 months (tiling must be removed) | 20–35 |
+| E. Speed | 1–2 months | 1–2 months | 5–10 |
+| **Total** | 5–9 months | **about 4.5–8 months** | **about 35–65** |
+
+Next step: Tool 2 (call logger). Detours on the ~30 main candidates count calls per frame and log
+their arguments on the iPad, in the next test build that also has a new feature.

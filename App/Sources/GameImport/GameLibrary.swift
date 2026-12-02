@@ -232,8 +232,8 @@ final class GameLibrary: ObservableObject {
     /// Starts the game: the launcher from Documents/Export (default.xex exported with "Export game
     /// code"), every other file straight from the chosen disc image. Main thread, as UIKit
     /// requires for the game's window; returns when the game ends.
-    /// safe: 0.1.31's drawing (no render pass trimming, no upload batching, Metal's default math)
-    /// instead of 0.1.36's speed changes.
+    /// safe: 0.1.31's drawing (no render pass trimming, Metal's default math) instead of the
+    /// speed changes. Upload batching (0.1.36) is off in both since 0.1.37.
     /// speedTest: patch 0029's speed test (shell 0.1.34), which leaves out one kind of GPU work
     /// at a time to measure what the iPad GPU spends a frame on.
     func play(safe: Bool = false, speedTest: Bool = false) {
@@ -260,13 +260,15 @@ final class GameLibrary: ObservableObject {
         setenv("MVK_CONFIG_LOG_LEVEL", "2", 1)
         setenv("NFSMW_RENDER_PATH", "fbo", 1)
         setenv("NFSMW_RENDER_AREA_TRIM", safe ? "0" : "1", 1)
-        setenv("NFSMW_UPLOAD_BATCH", safe ? "0" : "1", 1)
+        // Shell 0.1.37: upload batching (patch 0031) off: in 0.1.36 it uploaded 13 GB every 10 s
+        // while driving, and both drives crashed.
+        setenv("NFSMW_UPLOAD_BATCH", "0", 1)
         // Shell 0.1.36: Metal fast math for every shader (1); MoltenVK's default (2, on demand)
         // turns it off for the translated shaders, which mark much of their math as precise.
         setenv("MVK_CONFIG_FAST_MATH_ENABLED", safe ? "2" : "1", 1)
         setenv("NFSMW_SPEED_TEST", speedTest ? "1" : "0", 1)
-        if speedTest { log("Play: speed test (the picture is wrong for parts of it)") }
-        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, upload batching, fast math)")")
+        if speedTest { log("Play: speed test (export copy at a memory wait after 2 ms or 20 ms, in turn)") }
+        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math)")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.
         crashlog_set_rexglue_logs(documents.appendingPathComponent("rexglue/logs").path)

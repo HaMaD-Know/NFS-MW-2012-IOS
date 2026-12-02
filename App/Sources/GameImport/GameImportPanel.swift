@@ -69,7 +69,7 @@ struct GameImportPanel: View {
                         .buttonStyle(.bordered)
                 }
                 .disabled(library.busy)
-                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the speed changes; Play (safe) draws like 0.1.31, if Play shows a wrong picture or crashes. Speed test: drive in the open world for 3 minutes; it compares the new upload batching on and off every 20 s (the picture stays normal).")
+                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the speed changes; Play (safe) draws like 0.1.31, if Play shows a wrong picture or crashes. Speed test: drive in the open world for 3 minutes; every 20 s it switches how soon memory exports are copied back (2 ms or 20 ms; the picture stays normal).")
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)
             } else {

@@ -1018,14 +1018,17 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
       }
       Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
-          " (from 60 s: 20 s normal, then 20 s without upload batching, in turn)");
+          " (from 60 s: 20 s normal, then 20 s with the export copy after 20 ms, in turn)");
     }
   }
   int skip_mode_now = 0;
   // Shell 0.1.36: 0.1.35 split the draw cost (open world, ms of GPU per frame: normal ~115,
   // without pixels ~64, without draw commands but everything around them ~42, no draws ~35).
   // The speed test now compares patch 0031's upload batching on (mode 0) and off (mode 6).
-  static const char *const kSkipModeNames[] = {"normal", "", "", "", "", "", "upload batching off"};
+  // Shell 0.1.37: batching is off; the speed test compares the export copy at a memory wait
+  // after 2 ms (mode 0) and after 20 ms (mode 7, patch 0032).
+  static const char *const kSkipModeNames[] = {"normal", "", "", "", "", "",
+                                               "upload batching off", "export copy after 20 ms"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1112,7 +1115,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
               std::to_string(d(25)) + ", buffer copies " + std::to_string(d(26)) +
               ", dispatches " + std::to_string(d(27)));
           const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
-          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 6 : 0);
+          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 7 : 0);
           set_skip_mode(skip_mode_now);
         }
         // Shell 0.1.36 (patch 0031): uploads and what they cost in render passes. Pages are
@@ -1122,6 +1125,10 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
                       "render passes %llu, barriers %llu, dispatches %llu",
                       d(28), d(29) * 16 / 1024, d(30) * 16 / 1024, d(13), d(25), d(27));
         Say(text);
+        // Shell 0.1.37 (patch 0032): export bytes the old copy-back would have written over the
+        // game's newer data (the GPU's copy was older and the exports did not change them).
+        Say("  Play: last 10 s export copy-back: " + std::to_string(d(31)) +
+            " bytes kept that the old copy would have overwritten with older GPU data");
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
       }

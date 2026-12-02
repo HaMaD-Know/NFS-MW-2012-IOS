@@ -1005,9 +1005,10 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   uint64_t kernel_last[5] = {}, gpu_last[28] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
   if (gpu_counters) gpu_counters(gpu_last, 28);
-  // Shell 0.1.34 (patch 0029): the speed test. With NFSMW_SPEED_TEST=1, after 60 s of play each
-  // 20 s leaves out one kind of GPU work, in turn: none, render target transfers, resolves,
-  // draws. The timer line names the mode its 10 s ran with.
+  // Shell 0.1.34/0.1.35 (patches 0029, 0030): the speed test. With NFSMW_SPEED_TEST=1, after 60 s
+  // of play each 20 s leaves out a part of the GPU work, in turn: none, the pixels of draws, the
+  // draw commands (everything around them kept), whole draws. 0.1.34 found the draws cost the
+  // time (no draws: 1.2 s of 10 s waiting for the GPU and 30 fps, against 7.4 s and 6 fps).
   using SkipModeFn = void (*)(int);
   SkipModeFn set_skip_mode = nullptr;
   {
@@ -1017,13 +1018,13 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
       }
       Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
-          " (from 60 s: 20 s each normal, no transfers, no resolves, no draws; the picture is "
+          " (from 60 s: 20 s each normal, no pixels, no draw commands, no draws; the picture is "
           "wrong while a part is left out)");
     }
   }
   int skip_mode_now = 0;
-  static const char *const kSkipModeNames[] = {"normal", "no render target transfers",
-                                               "no resolves", "no draws"};
+  static const char *const kSkipModeNames[] = {"normal", "draws without pixels",
+                                               "no draw commands (rest kept)", "no draws"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1106,7 +1107,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         if (set_skip_mode) {
           Say(std::string("  Play: speed test, last 10 s: ") + kSkipModeNames[skip_mode_now] +
               ", waiting for GPU " + std::to_string(static_cast<long long>(d(18) / 1000)) +
-              " ms, " + std::to_string(static_cast<int>(stats.fps)) + " fps");
+              " ms, " + std::to_string(static_cast<int>(stats.fps)) + " fps, barriers " +
+              std::to_string(d(25)) + ", buffer copies " + std::to_string(d(26)) +
+              ", dispatches " + std::to_string(d(27)));
           const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
           skip_mode_now = played < 60 ? 0 : static_cast<int>(((played - 60) / 20) % 4);
           set_skip_mode(skip_mode_now);

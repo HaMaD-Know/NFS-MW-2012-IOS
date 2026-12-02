@@ -1,0 +1,94 @@
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 7bba3fa..398e109 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -56,8 +56,9 @@ namespace rex::gpu {
+  * before trimming (kilopixels), 24 after.
+  */
+ inline std::atomic<uint64_t> diag_gpu_counters[28];
+-// iOS patch 0029: speed test, the GPU work left out (0 none, 1 render target transfers,
+-// 2 resolves, 3 draws without memory exports).
++// iOS patch 0029/0030: speed test, the GPU work left out (0 none, 1 pixels of draws, 2 draw
++// commands, 3 draws, 4 render target transfers, 5 resolves; export draws always run);
++// counters 25 pipeline barriers, 26 buffer copies, 27 dispatches (patch 0030).
+ inline std::atomic<int> diag_skip_mode{0};
+ 
+ class XenosGraphicsDriverBase;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index efa7a51..6552e22 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3872,6 +3872,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+       render_target_cache_->GetLastUpdateRenderPass(),
+       render_target_cache_->GetLastUpdateFramebuffer());
++  if (diag_skip_mode.load(std::memory_order_relaxed) == 2 && memexport_ranges_.empty()) {
++    return true;  // iOS patch 0030: speed test, no draw commands (everything else kept)
++  }
+ 
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+@@ -4170,8 +4173,8 @@ bool VulkanCommandProcessor::IssueCopy() {
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+ 
+-  if (diag_skip_mode.load(std::memory_order_relaxed) == 2) {
+-    return true;  // iOS patch 0029: speed test, no resolves
++  if (diag_skip_mode.load(std::memory_order_relaxed) == 5) {
++    return true;  // iOS patch 0029/0030: speed test, no resolves
+   }
+   if (!BeginSubmission(true)) {
+     return false;
+@@ -5720,6 +5723,11 @@ void VulkanCommandProcessor::UpdateDynamicState(
+   scissor_rect.offset.y = static_cast<i32>(scissor.offset[1]);
+   scissor_rect.extent.width = scissor.extent[0];
+   scissor_rect.extent.height = scissor.extent[1];
++  if (diag_skip_mode.load(std::memory_order_relaxed) == 1 && memexport_ranges_.empty()) {
++    // iOS patch 0030: speed test, draws without pixels.
++    scissor_rect.extent.width = std::min<u32>(scissor_rect.extent.width, 1);
++    scissor_rect.extent.height = std::min<u32>(scissor_rect.extent.height, 1);
++  }
+   SetScissor(scissor_rect);
+ 
+   if (render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+index 6ecbaa1..b9e71ef 100644
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -147,6 +147,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+       } break;
+ 
+       case Command::kVkCopyBuffer: {
++        diag_gpu_counters[26].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0030
+         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
+         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
+                             reinterpret_cast<const VkBufferCopy*>(
+@@ -172,6 +173,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+       } break;
+ 
+       case Command::kVkDispatch: {
++        diag_gpu_counters[27].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0030
+         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
+                           args.group_count_z);
+@@ -241,6 +243,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         break;
+ 
+       case Command::kVkPipelineBarrier: {
++        diag_gpu_counters[25].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0030
+         auto& args = *reinterpret_cast<const ArgsVkPipelineBarrier*>(stream);
+         size_t barrier_offset_bytes = sizeof(ArgsVkPipelineBarrier);
+         const VkMemoryBarrier* memory_barriers = nullptr;
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 5739780..2cbdf83 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -4185,7 +4185,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+ 
+   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
+-  if (!resolve_clear_needed && diag_skip_mode.load(std::memory_order_relaxed) == 1) {
++  if (!resolve_clear_needed && diag_skip_mode.load(std::memory_order_relaxed) == 4) {
+     return;  // iOS patch 0029: speed test, no render target transfers
+   }
+   VkClearRect resolve_clear_rect;

@@ -234,7 +234,9 @@ final class GameLibrary: ObservableObject {
     /// requires for the game's window; returns when the game ends.
     /// noTrim: render passes keep their full size (0.1.31's drawing) instead of 0.1.33's
     /// trimming to the rows the draws use (patch 0028).
-    func play(noTrim: Bool = false) {
+    /// speedTest: patch 0029's speed test (shell 0.1.34), which leaves out one kind of GPU work
+    /// at a time to measure what the iPad GPU spends a frame on.
+    func play(noTrim: Bool = false, speedTest: Bool = false) {
         refreshTestManifest()
         guard sourceIsImage, let url = resolveBookmark() else {
             publish(.noGame, title: "Choose the disc image first",
@@ -258,6 +260,8 @@ final class GameLibrary: ObservableObject {
         setenv("MVK_CONFIG_LOG_LEVEL", "2", 1)
         setenv("NFSMW_RENDER_PATH", "fbo", 1)
         setenv("NFSMW_RENDER_AREA_TRIM", noTrim ? "0" : "1", 1)
+        setenv("NFSMW_SPEED_TEST", speedTest ? "1" : "0", 1)
+        if speedTest { log("Play: speed test (the picture is wrong for parts of it)") }
         log("Play: \(noTrim ? "render pass trimming off (0.1.31 drawing)" : "render pass trimming on")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.

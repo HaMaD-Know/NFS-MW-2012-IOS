@@ -1004,7 +1004,26 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   }
   uint64_t kernel_last[5] = {}, gpu_last[28] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
-  if (gpu_counters) gpu_counters(gpu_last, 12);
+  if (gpu_counters) gpu_counters(gpu_last, 28);
+  // Shell 0.1.34 (patch 0029): the speed test. With NFSMW_SPEED_TEST=1, after 60 s of play each
+  // 20 s leaves out one kind of GPU work, in turn: none, render target transfers, resolves,
+  // draws. The timer line names the mode its 10 s ran with.
+  using SkipModeFn = void (*)(int);
+  SkipModeFn set_skip_mode = nullptr;
+  {
+    const char *test = std::getenv("NFSMW_SPEED_TEST");
+    if (test && test[0] == '1') {
+      if (void *gpu_lib = dlopen("@rpath/librexgpu-xenos-vulkan.dylib", RTLD_NOW | RTLD_NOLOAD)) {
+        set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
+      }
+      Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
+          " (from 60 s: 20 s each normal, no transfers, no resolves, no draws; the picture is "
+          "wrong while a part is left out)");
+    }
+  }
+  int skip_mode_now = 0;
+  static const char *const kSkipModeNames[] = {"normal", "no render target transfers",
+                                               "no resolves", "no draws"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1084,6 +1103,14 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
                       d(21), g[22] ? "interlock" : "render targets",
                       d(23) ? d(24) * 100 / d(23) : 100ULL);
         Say(text);
+        if (set_skip_mode) {
+          Say(std::string("  Play: speed test, last 10 s: ") + kSkipModeNames[skip_mode_now] +
+              ", waiting for GPU " + std::to_string(static_cast<long long>(d(18) / 1000)) +
+              " ms, " + std::to_string(static_cast<int>(stats.fps)) + " fps");
+          const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
+          skip_mode_now = played < 60 ? 0 : static_cast<int>(((played - 60) / 20) % 4);
+          set_skip_mode(skip_mode_now);
+        }
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
       }

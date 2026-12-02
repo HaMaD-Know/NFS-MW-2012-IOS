@@ -65,9 +65,11 @@ struct GameImportPanel: View {
                         .buttonStyle(.borderedProminent)
                     Button("▶ Play (no trim)") { library.play(noTrim: true) }
                         .buttonStyle(.bordered)
+                    Button("⏱ Speed test") { library.play(speedTest: true) }
+                        .buttonStyle(.bordered)
                 }
                 .disabled(library.busy)
-                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play draws only the part of each picture the game uses (faster on the iPad GPU); Play (no trim) draws like 0.1.31, if Play shows a wrong picture.")
+                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play draws only the part of each picture the game uses (faster on the iPad GPU); Play (no trim) draws like 0.1.31, if Play shows a wrong picture. Speed test: drive in the open world for 3 minutes; after the first minute parts of the picture switch off for 20 s at a time (that is expected).")
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)
             } else {

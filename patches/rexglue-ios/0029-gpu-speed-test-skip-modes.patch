@@ -1,0 +1,68 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 8e57c01..f73a48c 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -1671,6 +1671,11 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader,
+ 
+ }  // namespace rex::gpu
+ 
++// iOS patch 0029: lets the iPad shell choose the speed test's skip mode.
++extern "C" __attribute__((visibility("default"))) void rex_diag_set_skip_mode(int mode) {
++  rex::gpu::diag_skip_mode.store(mode, std::memory_order_relaxed);
++}
++
+ // iOS patch 0022: lets the iPad shell read the GPU counters.
+ extern "C" __attribute__((visibility("default"))) void rex_diag_gpu_counters(uint64_t* out, int count) {
+   for (int i = 0; i < count && i < 28; ++i) {
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 6ac1de8..7bba3fa 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -56,6 +56,9 @@ namespace rex::gpu {
+  * before trimming (kilopixels), 24 after.
+  */
+ inline std::atomic<uint64_t> diag_gpu_counters[28];
++// iOS patch 0029: speed test, the GPU work left out (0 none, 1 render target transfers,
++// 2 resolves, 3 draws without memory exports).
++inline std::atomic<int> diag_skip_mode{0};
+ 
+ class XenosGraphicsDriverBase;
+ class XenosSettings;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index ba05dd2..efa7a51 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3514,6 +3514,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     }
+     draw_state::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+   }
++  if (diag_skip_mode.load(std::memory_order_relaxed) == 3 && memexport_ranges_.empty()) {
++    return true;  // iOS patch 0029: speed test, no draws
++  }
+   xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
+       draw_state::GetNormalizedDepthControl(regs);
+ 
+@@ -4167,6 +4170,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+ 
++  if (diag_skip_mode.load(std::memory_order_relaxed) == 2) {
++    return true;  // iOS patch 0029: speed test, no resolves
++  }
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 5c5e1e2..5739780 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -4185,6 +4185,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+ 
+   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
++  if (!resolve_clear_needed && diag_skip_mode.load(std::memory_order_relaxed) == 1) {
++    return;  // iOS patch 0029: speed test, no render target transfers
++  }
+   VkClearRect resolve_clear_rect;
+   if (resolve_clear_needed) {
+     resolve_clear_rect.rect.offset.x =

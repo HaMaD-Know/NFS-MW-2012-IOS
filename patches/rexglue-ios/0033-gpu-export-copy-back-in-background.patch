@@ -1,0 +1,365 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index ac57fae..1a397f9 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -996,6 +996,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+   bool matched = false;
+   u32 attempts = 0;
+   bool just_flushed = false;  // iOS patch 0026
++  bool copy_started = false;  // iOS patch 0033
++  static const bool export_async_env = [] {
++    const char* v = std::getenv("NFSMW_EXPORT_ASYNC");
++    return !(v && v[0] == '0');
++  }();
+   static const bool smart_flush = [] {
+     const char* v = std::getenv("NFSMW_SMART_FLUSH");
+     return !(v && v[0] == '0');
+@@ -1086,8 +1091,24 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+       }
+     }
+     if (!matched && is_memory) {
++      // iOS patch 0033: a finished background copy reaches guest memory first.
++      const bool export_async =
++          export_async_env && diag_skip_mode.load(std::memory_order_relaxed) != 8;
++      if (export_async && PollPendingGpuWrites()) {
++        just_flushed = true;
++        continue;
++      }
+       const int cover = PendingGpuWritesCover(poll_reg_addr & ~static_cast<u32>(0x3));
+-      if (cover >= 0) {
++      if (cover == 0 && export_async && smart_flush) {
++        // Not waiting on an export: start the copy after 2 ms and keep polling the wait.
++        if (!copy_started &&
++            std::chrono::steady_clock::now() - wait_start >= std::chrono::milliseconds(2)) {
++          copy_started = true;
++          if (StartPendingGpuWritesCopy()) {
++            diag_gpu_counters[20].fetch_add(1, std::memory_order_relaxed);
++          }
++        }
++      } else if (cover >= 0) {
+         const bool at_once = cover == 1 || !smart_flush;
+         // iOS patch 0032: speed test mode 7 waits 20 ms before the copy.
+         const auto flush_delay = std::chrono::milliseconds(
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 5662b51..14fdcd3 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -60,7 +60,8 @@ namespace rex::gpu {
+ inline std::atomic<uint64_t> diag_gpu_counters[32];
+ // iOS patch 0029/0030: speed test, the GPU work left out (0 none, 1 pixels of draws, 2 draw
+ // commands, 3 draws, 4 render target transfers, 5 resolves, 6 upload batching (patch 0031),
+-// 7 export copy at a memory wait after 20 ms instead of 2 ms (patch 0032);
++// 7 export copy at a memory wait after 20 ms instead of 2 ms (patch 0032), 8 export copy-back
++// waiting for the GPU as before patch 0033;
+ // export draws always run);
+ // counters 25 pipeline barriers, 26 buffer copies, 27 dispatches (patch 0030).
+ inline std::atomic<int> diag_skip_mode{0};
+@@ -307,6 +308,10 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
+    * @return True when something was copied.
+    */
+   virtual bool FlushPendingGpuWrites() { return false; }
++  // iOS patch 0033: start the copy of pending exports without waiting (true if started), and
++  // apply a finished copy to guest memory (true if applied).
++  virtual bool StartPendingGpuWritesCopy() { return false; }
++  virtual bool PollPendingGpuWrites() { return false; }
+   // iOS patch 0026: -1 nothing pending, 0 pending but not covering the address, 1 covering it.
+   virtual int PendingGpuWritesCover(u32 /*guest_address*/) { return -1; }
+   virtual bool ReadHostGpuWord([[maybe_unused]] u32 guest_address,
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 19576a1..29143a1 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -2149,7 +2149,19 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   }
+ 
+   // iOS patch 0021: once a frame, the memory exports of the frame reach guest memory.
+-  FlushPendingGpuWrites();
++  // iOS patch 0033: a finished copy is applied and the frame's copy starts without a wait.
++  {
++    static const bool export_async_env = [] {
++      const char* v = std::getenv("NFSMW_EXPORT_ASYNC");
++      return !(v && v[0] == '0');
++    }();
++    if (export_async_env && diag_skip_mode.load(std::memory_order_relaxed) != 8) {
++      PollPendingGpuWrites();
++      StartExportCopy(false);
++    } else {
++      FlushPendingGpuWrites();
++    }
++  }
+ 
+   // Opens a submission when the swap is the only command in the frame.
+   if (!BeginSubmission(true)) {
+@@ -3823,7 +3835,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+         }
+       }
+       const u32 size = memexport_range.size_bytes;
+-      if (!already_pending && size && export_before_used_ + size <= kExportBeforeBufferSize) {
++      if (!already_pending && size && export_before_used_ + size <= kExportBeforeHalf) {
+         const gpu::vulkan::VulkanDevice* const before_device = GetVulkanDevice();
+         const gpu::vulkan::VulkanDevice::Functions& before_dfn = before_device->GetFunctions();
+         if (export_before_buffer_ == VK_NULL_HANDLE) {
+@@ -3841,7 +3853,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+           }
+         }
+         if (export_before_buffer_ != VK_NULL_HANDLE && export_before_mapping_) {
+-          const u32 offset = export_before_used_;
++          const u32 offset = export_before_half_base_ + export_before_used_;  // 0033: half
+           export_before_used_ += (size + 255) & ~u32(255);
+           shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+           PushBufferMemoryBarrier(export_before_buffer_, offset, size,
+@@ -4633,49 +4645,84 @@ bool VulkanCommandProcessor::ReadbackWaitedMemory(u32 guest_address) {
+ }
+ 
+ int VulkanCommandProcessor::PendingGpuWritesCover(u32 guest_address) {  // iOS patch 0026
+-  if (pending_memexport_ranges_.empty()) {
++  if (pending_memexport_ranges_.empty() && !export_inflight_) {
+     return -1;
+   }
+-  for (const draw_state::MemExportRange& range : pending_memexport_ranges_) {
+-    const u32 base = range.base_address_dwords << 2;
+-    if (guest_address >= base && guest_address - base < range.size_bytes) {
+-      return 1;
++  for (const auto* list : {&pending_memexport_ranges_, &export_inflight_ranges_}) {  // 0033
++    for (const draw_state::MemExportRange& range : *list) {
++      const u32 base = range.base_address_dwords << 2;
++      if (guest_address >= base && guest_address - base < range.size_bytes) {
++        return 1;
++      }
+     }
+   }
+   return 0;
+ }
+ 
+ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
++  // iOS patch 0033: start the copy of what is pending (if anything), then wait for the copy in
++  // flight and apply it.
++  const auto diag_start = std::chrono::steady_clock::now();  // iOS patch 0022
++  StartExportCopy(false);
++  if (!export_inflight_) {
++    return false;
++  }
++  CheckSubmissionFenceAndDeviceLoss(export_inflight_submission_);
++  const bool applied = ApplyInflightExportCopy();
++  diag_gpu_counters[2].fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
++                                     std::chrono::steady_clock::now() - diag_start)
++                                     .count(),
++                                 std::memory_order_relaxed);
++  return applied;
++}
++
++bool VulkanCommandProcessor::StartPendingGpuWritesCopy() {  // iOS patch 0033
++  return StartExportCopy(true);
++}
++
++bool VulkanCommandProcessor::PollPendingGpuWrites() {  // iOS patch 0033
++  if (!export_inflight_) {
++    return false;
++  }
++  if (GetCompletedSubmission() < export_inflight_submission_) {
++    CheckSubmissionFenceAndDeviceLoss(0);  // only polls the fences
++  }
++  if (GetCompletedSubmission() < export_inflight_submission_) {
++    return false;
++  }
++  return ApplyInflightExportCopy();
++}
++
++bool VulkanCommandProcessor::StartExportCopy(bool submit_now) {  // iOS patch 0033
+   if (pending_memexport_ranges_.empty()) {
+     return false;
+   }
+   static u32 failures_logged = 0;
+   auto fail = [this](const char* reason) {
+     if (failures_logged++ < 8) {
+-      REXGPU_WARN("FlushPendingGpuWrites failed: {}", reason);
++      REXGPU_WARN("Export copy-back failed: {}", reason);
+     }
+     pending_memexport_ranges_.clear();
+-  pending_memexport_snapshots_.clear();  // iOS patch 0024
+-  pending_memexport_before_offsets_.clear();  // iOS patch 0032
+-  export_before_used_ = 0;
++    pending_memexport_snapshots_.clear();
++    pending_memexport_before_offsets_.clear();
++    export_before_used_ = 0;
+     return false;
+   };
++  // One copy in flight: finish the previous one first (it is usually done by now).
++  if (export_inflight_) {
++    CheckSubmissionFenceAndDeviceLoss(export_inflight_submission_);
++    ApplyInflightExportCopy();
++  }
+   u32 total_size = 0;
+   for (const draw_state::MemExportRange& range : pending_memexport_ranges_) {
+     total_size += range.size_bytes;
+   }
+-  const auto diag_start = std::chrono::steady_clock::now();  // iOS patch 0022
+   if (!total_size) {
+-    pending_memexport_ranges_.clear();
+-  pending_memexport_snapshots_.clear();  // iOS patch 0024
+-  pending_memexport_before_offsets_.clear();  // iOS patch 0032
+-  export_before_used_ = 0;
+-    return false;
++    return fail("empty ranges");
+   }
+   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+-  // The same steps as IssueDrawMemexportReadbackFullPath, for all pending ranges at once.
+   VkBuffer readback_buffer = VK_NULL_HANDLE;
+   VkDeviceMemory readback_memory = VK_NULL_HANDLE;
+   if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
+@@ -4703,16 +4750,48 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   PushBufferMemoryBarrier(readback_buffer, 0, total_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_HOST_READ_BIT);
+-  if (!AwaitAllQueueOperationsCompletion()) {
+-    dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+-    dfn.vkFreeMemory(device, readback_memory, nullptr);
+-    return fail("AwaitAllQueueOperationsCompletion");
++  export_inflight_ = true;
++  export_inflight_submission_ = GetCurrentSubmission();
++  export_inflight_size_ = total_size;
++  export_inflight_buffer_ = readback_buffer;
++  export_inflight_memory_ = readback_memory;
++  export_inflight_ranges_ = std::move(pending_memexport_ranges_);
++  export_inflight_snapshots_ = std::move(pending_memexport_snapshots_);
++  export_inflight_before_offsets_ = std::move(pending_memexport_before_offsets_);
++  pending_memexport_ranges_.clear();
++  pending_memexport_snapshots_.clear();
++  pending_memexport_before_offsets_.clear();
++  // New exports use the other half of the GPU "before" buffer while this copy is in flight.
++  export_before_half_base_ ^= kExportBeforeHalf;
++  export_before_used_ = 0;
++  if (submit_now) {
++    EndSubmission(false);  // sent now; the command processor goes on without waiting
+   }
++  return true;
++}
++
++bool VulkanCommandProcessor::ApplyInflightExportCopy() {  // iOS patch 0033 (0021/0024/0032)
++  if (!export_inflight_) {
++    return false;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  export_inflight_ = false;
++  const VkBuffer readback_buffer = export_inflight_buffer_;
++  const VkDeviceMemory readback_memory = export_inflight_memory_;
++  export_inflight_buffer_ = VK_NULL_HANDLE;
++  export_inflight_memory_ = VK_NULL_HANDLE;
+   void* mapping = nullptr;
+-  if (dfn.vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
++  if (GetCompletedSubmission() < export_inflight_submission_ ||
++      dfn.vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
++    static u32 failures_logged = 0;
++    if (failures_logged++ < 8) {
++      REXGPU_WARN("Export copy-back failed: the copy did not finish or could not be mapped");
++    }
+     dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+     dfn.vkFreeMemory(device, readback_memory, nullptr);
+-    return fail("vkMapMemory");
++    return false;
+   }
+   VkMappedMemoryRange mapped_range = {};
+   mapped_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+@@ -4730,17 +4809,17 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+     before_range.size = VK_WHOLE_SIZE;
+     dfn.vkInvalidateMappedMemoryRanges(device, 1, &before_range);
+   }
+-  for (size_t i = 0; i < pending_memexport_ranges_.size(); ++i) {
+-    const draw_state::MemExportRange& range = pending_memexport_ranges_[i];
+-    const u32 before_offset = i < pending_memexport_before_offsets_.size()
+-                                  ? pending_memexport_before_offsets_[i]
++  for (size_t i = 0; i < export_inflight_ranges_.size(); ++i) {
++    const draw_state::MemExportRange& range = export_inflight_ranges_[i];
++    const u32 before_offset = i < export_inflight_before_offsets_.size()
++                                  ? export_inflight_before_offsets_[i]
+                                   : UINT32_MAX;
+     u8* destination =
+         GetPhysicalForWrite(physical_memory_, range.base_address_dwords << 2, range.size_bytes);
++    const std::vector<u8>& snapshot = export_inflight_snapshots_[i];
+     if (destination && before_offset != UINT32_MAX && export_before_mapping_) {
+       // iOS patch 0032: only the bytes the exports changed on the GPU.
+       const u8* gpu_before = reinterpret_cast<const u8*>(export_before_mapping_) + before_offset;
+-      const std::vector<u8>& snapshot = pending_memexport_snapshots_[i];
+       const bool have_snapshot = snapshot.size() == range.size_bytes;
+       u64 stale = 0;
+       u32 stale_first = UINT32_MAX;
+@@ -4766,12 +4845,10 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+         }
+       }
+     } else if (destination) {
+-      // iOS patch 0024: only the bytes the GPU changed since the range was uploaded; the CPU's
+-      // later writes to the rest of the range stay.
+-      const std::vector<u8>& before = pending_memexport_snapshots_[i];
+-      if (before.size() == range.size_bytes) {
++      // iOS patch 0024: only the bytes the GPU changed since the range was uploaded.
++      if (snapshot.size() == range.size_bytes) {
+         for (u32 k = 0; k < range.size_bytes; ++k) {
+-          if (bytes[k] != before[k]) {
++          if (bytes[k] != snapshot[k]) {
+             destination[k] = bytes[k];
+           }
+         }
+@@ -4785,20 +4862,15 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+   dfn.vkFreeMemory(device, readback_memory, nullptr);
+   diag_gpu_counters[0].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0022
+-  diag_gpu_counters[1].fetch_add(total_size, std::memory_order_relaxed);
+-  diag_gpu_counters[2].fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
+-                                     std::chrono::steady_clock::now() - diag_start)
+-                                     .count(),
+-                                 std::memory_order_relaxed);
++  diag_gpu_counters[1].fetch_add(export_inflight_size_, std::memory_order_relaxed);
+   static u32 flushes_logged = 0;
+   if (flushes_logged++ < 4) {
+-    REXGPU_WARN("FlushPendingGpuWrites: copied {} memory export ranges ({} bytes)",
+-                pending_memexport_ranges_.size(), total_size);
++    REXGPU_WARN("Export copy-back: copied {} memory export ranges ({} bytes)",
++                export_inflight_ranges_.size(), export_inflight_size_);
+   }
+-  pending_memexport_ranges_.clear();
+-  pending_memexport_snapshots_.clear();  // iOS patch 0024
+-  pending_memexport_before_offsets_.clear();  // iOS patch 0032
+-  export_before_used_ = 0;
++  export_inflight_ranges_.clear();
++  export_inflight_snapshots_.clear();
++  export_inflight_before_offsets_.clear();
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 114c909..6d7c54d 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -458,6 +458,20 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // WAIT_REG_MEM waits on memory and at each swap (instead of after every export draw).
+   bool FlushPendingGpuWrites() override;
+   int PendingGpuWritesCover(u32 guest_address) override;  // iOS patch 0026
++  // iOS patch 0033: copy-back in the background, one copy in flight at a time.
++  bool StartPendingGpuWritesCopy() override;
++  bool PollPendingGpuWrites() override;
++  bool StartExportCopy(bool submit_now);
++  bool ApplyInflightExportCopy();
++  bool export_inflight_ = false;
++  u64 export_inflight_submission_ = 0;
++  u32 export_inflight_size_ = 0;
++  VkBuffer export_inflight_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory export_inflight_memory_ = VK_NULL_HANDLE;
++  std::vector<draw_state::MemExportRange> export_inflight_ranges_;
++  std::vector<std::vector<u8>> export_inflight_snapshots_;
++  std::vector<u32> export_inflight_before_offsets_;
++  u32 export_before_half_base_ = 0;
+   std::vector<draw_state::MemExportRange> pending_memexport_ranges_;
+   // iOS patch 0024: guest memory of each pending range right after its upload, and of the
+   // current draw's export ranges.
+@@ -473,6 +487,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   void* export_before_mapping_ = nullptr;
+   u32 export_before_used_ = 0;
+   static constexpr u32 kExportBeforeBufferSize = 8 << 20;
++  static constexpr u32 kExportBeforeHalf = kExportBeforeBufferSize / 2;  // iOS patch 0033
+   struct LargeResolveRange {
+     u32 address = 0;
+     u32 length = 0;

@@ -1018,7 +1018,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
       }
       Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
-          " (from 60 s: 20 s normal, then 20 s with the export copy after 20 ms, in turn)");
+          " (from 60 s: 20 s normal, then 20 s with the old waiting export copy, in turn)");
     }
   }
   int skip_mode_now = 0;
@@ -1027,8 +1027,11 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   // The speed test now compares patch 0031's upload batching on (mode 0) and off (mode 6).
   // Shell 0.1.37: batching is off; the speed test compares the export copy at a memory wait
   // after 2 ms (mode 0) and after 20 ms (mode 7, patch 0032).
+  // Shell 0.1.38: the speed test compares the background export copy (mode 0, patch 0033) with
+  // the old copy that waits for the GPU (mode 8).
   static const char *const kSkipModeNames[] = {"normal", "", "", "", "", "",
-                                               "upload batching off", "export copy after 20 ms"};
+                                               "upload batching off", "export copy after 20 ms",
+                                               "old waiting export copy"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1102,7 +1105,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s timers: draws %llu, render passes %llu, real render target "
                       "transfers %llu, preparing GPU work %.0f ms, sending %.0f ms (%llu submissions), "
-                      "waiting for GPU %.0f ms; export copies at once %llu, after 2 ms %llu, "
+                      "waiting for GPU %.0f ms; export copies at once %llu, started after 2 ms %llu, "
                       "ended the wait %llu; drawing: %s; render pass area %llu%% of full",
                       d(12), d(13), d(14), d(15) / 1e3, d(16) / 1e3, d(17), d(18) / 1e3, d(19), d(20),
                       d(21), g[22] ? "interlock" : "render targets",
@@ -1115,7 +1118,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
               std::to_string(d(25)) + ", buffer copies " + std::to_string(d(26)) +
               ", dispatches " + std::to_string(d(27)));
           const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
-          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 7 : 0);
+          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 8 : 0);
           set_skip_mode(skip_mode_now);
         }
         // Shell 0.1.36 (patch 0031): uploads and what they cost in render passes. Pages are

@@ -115,9 +115,9 @@ emulated path as a fallback (a setting chooses the renderer), so the game stays 
 
   Output: only addresses, counts, opcode names, kernel import names and call depths: a private
   artifact (`gpu-function-finder`) and a summary in the private run.
-- **Tool 2 (next): call logger.** Generated detours (from Tool 1's list) that count calls per
+- **Tool 2: hook generator and call logger** (section 8). Generated pass-through hooks that count calls per
   frame and log arguments on the iPad, to name the functions (phase B).
-- **Tool 3 (later): shader translator test bench.** Runs ReXGlue's Xenos translator and
+- **Tool 3: shader batch translator** (section 8). Runs ReXGlue's Xenos translator and
   SPIRV-Cross on shaders captured on the iPad, and reports which ones fail, without game data
   leaving the device.
 
@@ -209,5 +209,76 @@ look like packet headers. They must be checked (risk 3).
 | E. Speed | 1–2 months | 1–2 months | 5–10 |
 | **Total** | 5–9 months | **about 4.5–8 months** | **about 35–65** |
 
-Next step: Tool 2 (call logger). Detours on the ~30 main candidates count calls per frame and log
-their arguments on the iPad, in the next test build that also has a new feature.
+## 8. Tools 2 and 3 (2026-12-03)
+
+### Tool 2: Direct3D hook generator and call logger
+
+- `Tools/d3d_hook_gen.py` turns the scan's list into one C++ file of ReXGlue overrides
+  (`REX_HOOK_RAW`). There is one hook per function: the 188 in the Direct3D block plus the 15
+  outside it that build packets, so **203 hooks**. Each hook has a role: 18 draw, 1 present,
+  15 wait, 2 init, 70 packets, 97 api.
+- Every hook calls the original function, so the game runs exactly as before. This file is the
+  skeleton of the new renderer: a Metal implementation later replaces one hook body at a time.
+- `MetalRenderer/CallLog/` is the logger. It is off unless the app starts with
+  `NFSMW_D3D_LOG=1`; when off, a hook only checks one flag.
+  - When on, it counts calls per function and per frame. A frame ends at the present call.
+  - It keeps the first arguments (r3–r6) of each function.
+  - Every 300 frames it writes a report to `Documents/rexglue/logs/d3d-calls.txt`.
+- Tested:
+  - Locally, with stand-in ReXGlue types: all 203 hooks compile with `-Werror`, every call
+    reaches the original, and per-frame counts and maximums are right.
+  - On the private CI (run 47121921893): the hook file **compiles against the real translated
+    game headers** with the SDK's own compiler flags, and the logger compiles with `-Werror`.
+  - It has **not run on the iPad yet**.
+- Still to do: compile the hooks and the logger into the game module in the private build, and
+  let the app set `NFSMW_D3D_LOG`. Then one iPad test gives the real per-frame call counts.
+
+### Tool 3: ahead-of-time shader translator
+
+- `Tools/shader_batch/` is a C++ tool built inside the pinned ReXGlue SDK.
+  - It finds Xbox 360 compiled shader containers in a file. Game code files are decoded first
+    with ReXGlue's XEX loader.
+  - For each shader it runs ReXGlue's own Xenos → SPIR-V translator (the one the iPad uses
+    today), then SPIRV-Cross → Metal Shading Language (iOS, MSL 3.0).
+  - Each shader runs in its own child process, so one crash cannot stop the batch.
+  - It prints counts only.
+- **Limit:** the private CI may only hold the two code files. Most game shaders are in the data
+  files (`.BNDL`), which never leave the iPad. So this run covers only the shaders built into
+  the game's code.
+
+**Result** (private run 47091953284):
+
+| | Vertex | Pixel | All |
+|---|---:|---:|---:|
+| Shader containers found in hawaii.xex.dll (none in default.xex) | | | 78 |
+| Unique shaders | 22 | 40 | 62 |
+| Analysed, translated to SPIR-V, marked valid | 22 | 40 | 62 |
+| Translator warnings or errors | 0 | 0 | 0 |
+| **Converted to MSL cleanly** | 22 | 40 | **62** |
+| Crashes | 0 | 0 | 0 |
+| Use memory export | 1 | 1 | 2 |
+
+- Average size: SPIR-V 23.9 KB, MSL 38.3 KB per shader.
+- The 2 memory-export shaders are likely the ones behind the GPU progress flag (shells
+  0.1.22–0.1.26).
+- **Not yet checked:** compiling the MSL with Apple's Metal compiler (needs a Mac or the iPad),
+  and the data-file shaders.
+- Next for Tool 3: build the same code into the app, so it runs on the iPad over the game's
+  shaders (from the bundles, or from ReXGlue's shader storage that Play already fills), and
+  caches the Metal results there.
+
+### What this changes in the estimate
+
+| Phase | After the scan | Now | iPad test rounds |
+|---|---|---|---|
+| A. Find the Direct3D layer | about 1 week left | done (scan and hook list) | 0 |
+| B. Hook and log | 2 weeks | about 1 week (hooks written and compile-checked; build wiring left) | 1–3 |
+| C. First frame in Metal | 4–8 weeks | 3–6 weeks (shader chain proven on 62 of this game's shaders) | 6–12 |
+| D. Each effect | 2–4 months | 2–4 months (unchanged: tiling, formats, effects) | 20–35 |
+| E. Speed | 1–2 months | 1–2 months | 5–10 |
+| **Total** | 4.5–8 months | **about 4–7 months** | **about 30–60** |
+
+The biggest unknowns stay the same:
+- how many shaders the data files hold, and whether they all translate as cleanly;
+- tiling;
+- the Xbox-only picture formats.

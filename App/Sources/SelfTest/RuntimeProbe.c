@@ -26,6 +26,10 @@ static void say(selftest_log_fn log, const char *fmt, ...) {
   if (log) log(buffer);
 }
 
+// Shell 0.1.39: a no-op stand-in for the fps label, for the macOS logic test that builds only the
+// C files. In the app, FpsOverlay.m's real (strong) definition replaces it at link time.
+__attribute__((weak)) void nfsmw_overlay_set_text(const char *text) { (void)text; }
+
 static int name_order(const void *a, const void *b) {
   return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
@@ -274,6 +278,10 @@ int selftest_rexglue_play(selftest_log_fn log, const char *iso, const char *code
   typedef int (*PlayFn)(const char *root, selftest_log_fn log, const char *iso, const char *code);
   PlayFn play = (PlayFn)load_host(log, "nfsmw_rexhost_play");
   if (!play) return 0;
+  // Shell 0.1.39: the fps counter on screen (an older host library without it is fine).
+  typedef void (*SetOverlayFn)(void (*fn)(const char *text));
+  SetOverlayFn set_overlay = (SetOverlayFn)load_host(NULL, "nfsmw_rexhost_set_overlay");
+  if (set_overlay) set_overlay(nfsmw_overlay_set_text);
   char root[1200];
   snprintf(root, sizeof root, "%s/rexglue", g_documents);
   return play(root, log, iso, code_folder);

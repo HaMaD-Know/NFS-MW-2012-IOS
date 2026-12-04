@@ -82,6 +82,11 @@ void Say(std::string_view text) {
   }
 }
 
+// Shell 0.1.39: an fps counter at the top of the screen. The app registers a function that shows
+// the text (a UIKit label over the game); Play calls it twice a second from its main loop.
+using OverlayFn = void (*)(const char *text);
+OverlayFn g_overlay = nullptr;
+
 // One line per checked item for the app's results list: RESULT|PASS or FAIL or SKIP|name|detail.
 void ReportResult(const char *status, const std::string &name, const std::string &detail) {
   Say(std::string("RESULT|") + status + "|" + name + "|" + detail);
@@ -983,6 +988,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   rex::gpu::IGraphicsSystem &graphics = app.GetGraphics();
   unsigned long long last_frames = 0;
   auto last_frame_change = start;
+  // Shell 0.1.39: on-screen fps counter, updated every 0.5 s.
+  unsigned long long overlay_frames = 0;
+  auto overlay_since = start;
   int hang_reports = 0;
   // Shell 0.1.28 diagnostics: the longest time without a new game frame in each 10-s window,
   // the app's memory (what iPadOS counts against it, and what is left), and a thread report when
@@ -1002,9 +1010,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
         ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
   }
-  uint64_t kernel_last[5] = {}, gpu_last[32] = {};
+  uint64_t kernel_last[5] = {}, gpu_last[48] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
-  if (gpu_counters) gpu_counters(gpu_last, 32);
+  if (gpu_counters) gpu_counters(gpu_last, 48);
   // Shell 0.1.34/0.1.35 (patches 0029, 0030): the speed test. With NFSMW_SPEED_TEST=1, after 60 s
   // of play each 20 s leaves out a part of the GPU work, in turn: none, the pixels of draws, the
   // draw commands (everything around them kept), whole draws. 0.1.34 found the draws cost the
@@ -1018,7 +1026,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         set_skip_mode = reinterpret_cast<SkipModeFn>(dlsym(gpu_lib, "rex_diag_set_skip_mode"));
       }
       Say(std::string("  Play: speed test ") + (set_skip_mode ? "on" : "not available") +
-          " (from 60 s: 20 s normal, then 20 s with the export copy after 20 ms, in turn)");
+          " (from 60 s: 20 s normal, then 20 s with the old waiting export copy, in turn)");
     }
   }
   int skip_mode_now = 0;
@@ -1027,8 +1035,11 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
   // The speed test now compares patch 0031's upload batching on (mode 0) and off (mode 6).
   // Shell 0.1.37: batching is off; the speed test compares the export copy at a memory wait
   // after 2 ms (mode 0) and after 20 ms (mode 7, patch 0032).
+  // Shell 0.1.38: the speed test compares the background export copy (mode 0, patch 0033) with
+  // the old copy that waits for the GPU (mode 8).
   static const char *const kSkipModeNames[] = {"normal", "", "", "", "", "",
-                                               "upload batching off", "export copy after 20 ms"};
+                                               "upload batching off", "export copy after 20 ms",
+                                               "old waiting export copy"};
   int slow_windows = 0;
   int slow_reports = 0;
   auto next_slow_report = start;
@@ -1038,6 +1049,15 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     // later, shows whether the threads moved). 5 s so the player need not wait (shell 0.1.17).
     const unsigned long long frames = graphics.GetFrameStats().frame_count;
     const auto now = std::chrono::steady_clock::now();
+    if (g_overlay && now - overlay_since >= std::chrono::milliseconds(500)) {
+      const double seconds = std::chrono::duration<double>(now - overlay_since).count();
+      char fps_text[32];
+      std::snprintf(fps_text, sizeof fps_text, "%.0f fps",
+                    (frames >= overlay_frames ? frames - overlay_frames : 0) / seconds);
+      g_overlay(fps_text);
+      overlay_frames = frames;
+      overlay_since = now;
+    }
     if (frames != last_frames) {
       if (last_frames > 0) {
         longest_gap_ms = std::max(
@@ -1070,9 +1090,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
       Say(text);
       longest_gap_ms = 0;
       if (kernel_counters && gpu_counters) {
-        uint64_t k[5] = {}, g[32] = {};
+        uint64_t k[5] = {}, g[48] = {};
         kernel_counters(k, 5);
-        gpu_counters(g, 32);
+        gpu_counters(g, 48);
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
                       "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
@@ -1102,7 +1122,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s timers: draws %llu, render passes %llu, real render target "
                       "transfers %llu, preparing GPU work %.0f ms, sending %.0f ms (%llu submissions), "
-                      "waiting for GPU %.0f ms; export copies at once %llu, after 2 ms %llu, "
+                      "waiting for GPU %.0f ms; export copies at once %llu, started after 2 ms %llu, "
                       "ended the wait %llu; drawing: %s; render pass area %llu%% of full",
                       d(12), d(13), d(14), d(15) / 1e3, d(16) / 1e3, d(17), d(18) / 1e3, d(19), d(20),
                       d(21), g[22] ? "interlock" : "render targets",
@@ -1115,7 +1135,7 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
               std::to_string(d(25)) + ", buffer copies " + std::to_string(d(26)) +
               ", dispatches " + std::to_string(d(27)));
           const auto played = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
-          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 7 : 0);
+          skip_mode_now = played < 60 ? 0 : (((played - 60) / 20) % 2 ? 8 : 0);
           set_skip_mode(skip_mode_now);
         }
         // Shell 0.1.36 (patch 0031): uploads and what they cost in render passes. Pages are
@@ -1129,6 +1149,19 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
         // game's newer data (the GPU's copy was older and the exports did not change them).
         Say("  Play: last 10 s export copy-back: " + std::to_string(d(31)) +
             " bytes kept that the old copy would have overwritten with older GPU data");
+        // Shell 0.1.39 (patch 0034): how long the GPU really worked (timestamps around each
+        // submission) and how much texture data it had to convert.
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s GPU work: %.0f ms (%llu submissions timed), texture loads "
+                      "%llu (%llu MB)",
+                      d(32) / 1e3, d(33), d(34), d(35) / 1024);
+        Say(text);
+        // Shell 0.1.40 (patch 0035): why textures are loaded again.
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s textures: created %llu, thrown out by the memory limit %llu, "
+                      "changed by the CPU %llu, by the GPU %llu; texture cache %llu MB",
+                      d(36), d(37), d(38), d(39), static_cast<unsigned long long>(g[40]));
+        Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
       }
@@ -1229,11 +1262,19 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
                                            std::string("--gpu.vulkan.render_target_path=") +
                                                RenderPath(),
                                            };
+    // Shell 0.1.40: a bigger texture cache (default soft 384 MB, hard 768 MB). 0.1.39 loaded
+    // ~120 MB of textures a frame while driving; if the cache throws textures out at its limit,
+    // they come back every frame. NFSMW_TEXTURE_CACHE_BIG=0 (Play (safe)) keeps the defaults.
+    std::vector<std::string> args_all = args;
+    if (const char *big = std::getenv("NFSMW_TEXTURE_CACHE_BIG"); !big || big[0] != '0') {
+      args_all.push_back("--gpu.xenos.texture_cache_memory_limit_soft=1024");
+      args_all.push_back("--gpu.xenos.texture_cache_memory_limit_hard=1536");
+    }
     int ok = 0;
     {
       Host app(true);
       Say("  Play: Init (shader cache: " + cache.string() + ")");
-      const rex::Result<void> init = app.Init(rex::CLIArgList::Parse(args));
+      const rex::Result<void> init = app.Init(rex::CLIArgList::Parse(args_all));
       if (!init) {
         Say("  Play: Init FAILED: " + init.error().GetDescription());
       } else if (!rex::app::IsShutdownRequested()) {
@@ -1267,6 +1308,10 @@ extern "C" __attribute__((visibility("default"))) int nfsmw_rexhost_has_game(voi
              ? 1
              : 0;
 #endif
+}
+
+extern "C" __attribute__((visibility("default"))) void nfsmw_rexhost_set_overlay(OverlayFn fn) {
+  g_overlay = fn;  // shell 0.1.39
 }
 
 extern "C" __attribute__((visibility("default"))) int nfsmw_rexhost_play(const char *root, LogFn log,

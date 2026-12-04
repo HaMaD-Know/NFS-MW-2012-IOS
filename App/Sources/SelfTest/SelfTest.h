@@ -95,6 +95,9 @@ void crashlog_redirect_stderr(void);
 /** On a crash, also copy the end of the newest .log file in this folder (ReXGlue's logs). */
 void crashlog_set_rexglue_logs(const char *folder);
 
+/** Shell 0.1.39: shows text (the fps) in a small label at the top of the screen (FpsOverlay.m). */
+void nfsmw_overlay_set_text(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

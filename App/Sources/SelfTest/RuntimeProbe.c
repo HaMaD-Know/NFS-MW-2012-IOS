@@ -26,6 +26,10 @@ static void say(selftest_log_fn log, const char *fmt, ...) {
   if (log) log(buffer);
 }
 
+// Shell 0.1.39: a no-op stand-in for the fps label, for the macOS logic test that builds only the
+// C files. In the app, FpsOverlay.m's real (strong) definition replaces it at link time.
+__attribute__((weak)) void nfsmw_overlay_set_text(const char *text) { (void)text; }
+
 static int name_order(const void *a, const void *b) {
   return strcmp(*(const char *const *)a, *(const char *const *)b);
 }

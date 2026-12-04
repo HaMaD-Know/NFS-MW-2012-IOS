@@ -266,12 +266,14 @@ final class GameLibrary: ObservableObject {
         // Shell 0.1.38 (patch 0033): memory exports are copied back in the background instead of
         // waiting for the whole GPU (0.1.37: ~7.7 s of every 10 s waiting while driving).
         setenv("NFSMW_EXPORT_ASYNC", safe ? "0" : "1", 1)
+        // Shell 0.1.40: a bigger texture cache (1 GB soft, 1.5 GB hard) against texture reloads.
+        setenv("NFSMW_TEXTURE_CACHE_BIG", safe ? "0" : "1", 1)
         // Shell 0.1.36: Metal fast math for every shader (1); MoltenVK's default (2, on demand)
         // turns it off for the translated shaders, which mark much of their math as precise.
         setenv("MVK_CONFIG_FAST_MATH_ENABLED", safe ? "2" : "1", 1)
         setenv("NFSMW_SPEED_TEST", speedTest ? "1" : "0", 1)
         if speedTest { log("Play: speed test (background export copy and the old waiting copy, in turn)") }
-        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math, background export copy started early)")")
+        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math, background export copy started early, bigger texture cache)")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.
         crashlog_set_rexglue_logs(documents.appendingPathComponent("rexglue/logs").path)

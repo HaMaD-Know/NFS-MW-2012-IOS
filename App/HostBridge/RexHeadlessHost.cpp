@@ -1010,9 +1010,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
     Say("  Play: diagnostics counters not found (kernel " + std::string(kernel_counters ? "yes" : "no") +
         ", GPU " + std::string(gpu_counters ? "yes" : "no") + ")");
   }
-  uint64_t kernel_last[5] = {}, gpu_last[40] = {};
+  uint64_t kernel_last[5] = {}, gpu_last[48] = {};
   if (kernel_counters) kernel_counters(kernel_last, 5);
-  if (gpu_counters) gpu_counters(gpu_last, 40);
+  if (gpu_counters) gpu_counters(gpu_last, 48);
   // Shell 0.1.34/0.1.35 (patches 0029, 0030): the speed test. With NFSMW_SPEED_TEST=1, after 60 s
   // of play each 20 s leaves out a part of the GPU work, in turn: none, the pixels of draws, the
   // draw commands (everything around them kept), whole draws. 0.1.34 found the draws cost the
@@ -1090,9 +1090,9 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
       Say(text);
       longest_gap_ms = 0;
       if (kernel_counters && gpu_counters) {
-        uint64_t k[5] = {}, g[40] = {};
+        uint64_t k[5] = {}, g[48] = {};
         kernel_counters(k, 5);
-        gpu_counters(g, 40);
+        gpu_counters(g, 48);
         std::snprintf(text, sizeof text,
                       "  Play: last 10 s: waits %llu (timeouts %llu, %.1f s waiting), events set %llu, "
                       "semaphores released %llu; GPU export copies %llu (%llu KB, %.0f ms), "
@@ -1155,6 +1155,12 @@ bool PlayGame(Host &app, const std::filesystem::path &root, const std::filesyste
                       "  Play: last 10 s GPU work: %.0f ms (%llu submissions timed), texture loads "
                       "%llu (%llu MB)",
                       d(32) / 1e3, d(33), d(34), d(35) / 1024);
+        Say(text);
+        // Shell 0.1.40 (patch 0035): why textures are loaded again.
+        std::snprintf(text, sizeof text,
+                      "  Play: last 10 s textures: created %llu, thrown out by the memory limit %llu, "
+                      "changed by the CPU %llu, by the GPU %llu; texture cache %llu MB",
+                      d(36), d(37), d(38), d(39), static_cast<unsigned long long>(g[40]));
         Say(text);
         std::memcpy(kernel_last, k, sizeof k);
         std::memcpy(gpu_last, g, sizeof g);
@@ -1256,11 +1262,19 @@ int PlayEntry(const char *root_text, LogFn log, const char *iso_text, const char
                                            std::string("--gpu.vulkan.render_target_path=") +
                                                RenderPath(),
                                            };
+    // Shell 0.1.40: a bigger texture cache (default soft 384 MB, hard 768 MB). 0.1.39 loaded
+    // ~120 MB of textures a frame while driving; if the cache throws textures out at its limit,
+    // they come back every frame. NFSMW_TEXTURE_CACHE_BIG=0 (Play (safe)) keeps the defaults.
+    std::vector<std::string> args_all = args;
+    if (const char *big = std::getenv("NFSMW_TEXTURE_CACHE_BIG"); !big || big[0] != '0') {
+      args_all.push_back("--gpu.xenos.texture_cache_memory_limit_soft=1024");
+      args_all.push_back("--gpu.xenos.texture_cache_memory_limit_hard=1536");
+    }
     int ok = 0;
     {
       Host app(true);
       Say("  Play: Init (shader cache: " + cache.string() + ")");
-      const rex::Result<void> init = app.Init(rex::CLIArgList::Parse(args));
+      const rex::Result<void> init = app.Init(rex::CLIArgList::Parse(args_all));
       if (!init) {
         Say("  Play: Init FAILED: " + init.error().GetDescription());
       } else if (!rex::app::IsShutdownRequested()) {

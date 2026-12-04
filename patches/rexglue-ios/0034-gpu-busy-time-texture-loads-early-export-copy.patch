@@ -1,0 +1,193 @@
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 1a397f9..16449e5 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -1701,7 +1701,7 @@ extern "C" __attribute__((visibility("default"))) void rex_diag_set_skip_mode(in
+ 
+ // iOS patch 0022: lets the iPad shell read the GPU counters.
+ extern "C" __attribute__((visibility("default"))) void rex_diag_gpu_counters(uint64_t* out, int count) {
+-  for (int i = 0; i < count && i < 32; ++i) {
++  for (int i = 0; i < count && i < 40; ++i) {
+     out[i] = rex::gpu::diag_gpu_counters[i].load(std::memory_order_relaxed);
+   }
+ }
+diff --git a/src/gpu/xenos/command_processor.h b/src/gpu/xenos/command_processor.h
+index 14fdcd3..33f765b 100644
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -55,9 +55,10 @@ namespace rex::gpu {
+  * path (0 host render targets, 1 fragment shader interlock); patch 0028: 23 render pass area
+  * before trimming (kilopixels), 24 after; patch 0031: 28 uploads, 29 pages uploaded, 30 pages
+  * added by upload batching; patch 0032: 31 export bytes the snapshot copy-back would have
+- * written although the exports did not change them.
++ * written although the exports did not change them; patch 0034: 32 microseconds of GPU work
++ * (timestamps), 33 timed submissions, 34 texture load dispatches, 35 texture KB loaded.
+  */
+-inline std::atomic<uint64_t> diag_gpu_counters[32];
++inline std::atomic<uint64_t> diag_gpu_counters[40];
+ // iOS patch 0029/0030: speed test, the GPU work left out (0 none, 1 pixels of draws, 2 draw
+ // commands, 3 draws, 4 render target transfers, 5 resolves, 6 upload batching (patch 0031),
+ // 7 export copy at a memory wait after 20 ms instead of 2 ms (patch 0032), 8 export copy-back
+diff --git a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+index 1478daf..9ad69ef 100644
+--- a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
++++ b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+@@ -34,6 +34,8 @@ REX_VK_FUNCTION(vkCmdEndQuery)
+ REX_VK_FUNCTION(vkCmdPipelineBarrier)
+ REX_VK_FUNCTION(vkCmdPushConstants)
+ REX_VK_FUNCTION(vkCmdResetQueryPool)
++REX_VK_FUNCTION(vkCmdWriteTimestamp)  // iOS patch 0034
++REX_VK_FUNCTION(vkGetQueryPoolResults)  // iOS patch 0034
+ REX_VK_FUNCTION(vkCmdSetBlendConstants)
+ REX_VK_FUNCTION(vkCmdSetDepthBias)
+ REX_VK_FUNCTION(vkCmdSetScissor)
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 29143a1..82c1c9b 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3484,6 +3484,22 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   if (export_flush_batch && !memexport_used_vertex && !pending_memexport_ranges_.empty()) {
+     FlushPendingGpuWrites();
+   }
++  // iOS patch 0034: start the copy of a finished export group at once (submitted now), unless
++  // an earlier copy is still on the GPU (then the memory wait or the swap starts it).
++  {
++    static const bool export_async_env = [] {
++      const char* v = std::getenv("NFSMW_EXPORT_ASYNC");
++      return !(v && v[0] == '0');
++    }();
++    if (!export_flush_batch && export_async_env &&
++        diag_skip_mode.load(std::memory_order_relaxed) != 8 && !memexport_used_vertex &&
++        !pending_memexport_ranges_.empty()) {
++      PollPendingGpuWrites();
++      if (!export_inflight_) {
++        StartExportCopy(true);
++      }
++    }
++  }
+ 
+   bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
+   bool is_rasterization_done =
+@@ -4676,6 +4692,29 @@ bool VulkanCommandProcessor::FlushPendingGpuWrites() {
+   return applied;
+ }
+ 
++void VulkanCommandProcessor::ReadSubmissionGpuTimes() {  // iOS patch 0034
++  if (gpu_time_pool_ == VK_NULL_HANDLE) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  while (!gpu_time_pending_.empty() && gpu_time_pending_.front().first <= submission_completed_) {
++    const u32 query = gpu_time_pending_.front().second;
++    gpu_time_pending_.pop_front();
++    u64 stamps[2] = {};
++    if (dfn.vkGetQueryPoolResults(vulkan_device->GetDevice(), gpu_time_pool_, query, 2,
++                                  sizeof(stamps), stamps, sizeof(u64),
++                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
++        stamps[1] > stamps[0]) {
++      const double us = double(stamps[1] - stamps[0]) * gpu_time_period_ns_ / 1000.0;
++      if (us < 10e6) {
++        diag_gpu_counters[32].fetch_add(static_cast<u64>(us), std::memory_order_relaxed);
++        diag_gpu_counters[33].fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++  }
++}
++
+ bool VulkanCommandProcessor::StartPendingGpuWritesCopy() {  // iOS patch 0033
+   return StartExportCopy(true);
+ }
+@@ -5229,6 +5268,10 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
+     return;
+   }
+   fences_free_.reserve(fences_free_.size() + fences_awaited);
++  struct GpuTimeReader {  // iOS patch 0034: after submission_completed_ moves on
++    VulkanCommandProcessor* self;
++    ~GpuTimeReader() { self->ReadSubmissionGpuTimes(); }
++  } gpu_time_reader{this};
+   auto submissions_in_flight_fences_awaited_end = submissions_in_flight_fences_.cbegin();
+   std::advance(submissions_in_flight_fences_awaited_end, fences_awaited);
+   fences_free_.insert(fences_free_.cend(), submissions_in_flight_fences_.cbegin(),
+@@ -5584,7 +5627,40 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
+     }
+     const auto diag_replay_start = std::chrono::steady_clock::now();  // iOS patch 0026
++    // iOS patch 0034: GPU timestamps around the submission (when the device has them).
++    if (!gpu_time_checked_) {
++      gpu_time_checked_ = true;
++      VkPhysicalDeviceProperties physical_properties = {};
++      vulkan_device->GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceProperties(
++          vulkan_device->GetPhysicalDevice(), &physical_properties);
++      if (physical_properties.limits.timestampComputeAndGraphics &&
++          physical_properties.limits.timestampPeriod > 0.0f) {
++        VkQueryPoolCreateInfo time_pool_info = {};
++        time_pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++        time_pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++        time_pool_info.queryCount = kGpuTimeSlots * 2;
++        if (dfn.vkCreateQueryPool(device, &time_pool_info, nullptr, &gpu_time_pool_) !=
++            VK_SUCCESS) {
++          gpu_time_pool_ = VK_NULL_HANDLE;
++        }
++        gpu_time_period_ns_ = physical_properties.limits.timestampPeriod;
++      }
++      REXGPU_WARN("GPU timestamps: {} (period {} ns)",
++                  gpu_time_pool_ != VK_NULL_HANDLE ? "on" : "not available", gpu_time_period_ns_);
++    }
++    u32 gpu_time_query = UINT32_MAX;
++    if (gpu_time_pool_ != VK_NULL_HANDLE && gpu_time_pending_.size() < kGpuTimeSlots) {
++      gpu_time_query = (gpu_time_next_slot_++ % kGpuTimeSlots) * 2;
++      dfn.vkCmdResetQueryPool(command_buffer.buffer, gpu_time_pool_, gpu_time_query, 2);
++      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                              gpu_time_pool_, gpu_time_query);
++    }
+     deferred_command_buffer_.Execute(command_buffer.buffer);
++    if (gpu_time_query != UINT32_MAX) {
++      dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                              gpu_time_pool_, gpu_time_query + 1);
++      gpu_time_pending_.emplace_back(GetCurrentSubmission(), gpu_time_query);
++    }
+     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
+     }
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index 6d7c54d..e92303f 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -472,6 +472,14 @@ class VulkanCommandProcessor : public CommandProcessor {
+   std::vector<std::vector<u8>> export_inflight_snapshots_;
+   std::vector<u32> export_inflight_before_offsets_;
+   u32 export_before_half_base_ = 0;
++  // iOS patch 0034: GPU timestamps at the start and end of each submission.
++  void ReadSubmissionGpuTimes();
++  VkQueryPool gpu_time_pool_ = VK_NULL_HANDLE;
++  bool gpu_time_checked_ = false;
++  double gpu_time_period_ns_ = 0.0;
++  std::deque<std::pair<u64, u32>> gpu_time_pending_;  // submission, first query
++  u32 gpu_time_next_slot_ = 0;
++  static constexpr u32 kGpuTimeSlots = 128;
+   std::vector<draw_state::MemExportRange> pending_memexport_ranges_;
+   // iOS patch 0024: guest memory of each pending range right after its upload, and of the
+   // current draw's export ranges.
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index c1c61d1..01d47f0 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -1502,6 +1502,9 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+                                           &load_constants.host_offset);
+       }
+       command_processor_.SubmitBarriers(true);
++      diag_gpu_counters[34].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0034
++      diag_gpu_counters[35].fetch_add(level_array_layer_stride_bytes_scaled >> 10,
++                                      std::memory_order_relaxed);
+       command_buffer.CmdVkDispatch(group_count_x, group_count_y, load_constants.size_blocks[2]);
+       load_constants.guest_offset += level_array_layer_stride_bytes_scaled;
+       load_constants.host_offset += static_cast<u32>(level_host_layout.layer_size_bytes);
+@@ -1601,6 +1604,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+                                             &load_constants_float_convert.host_offset);
+         }
+         command_processor_.SubmitBarriers(true);
++        diag_gpu_counters[34].fetch_add(1, std::memory_order_relaxed);  // iOS patch 0034
+         command_buffer.CmdVkDispatch(group_count_x, group_count_y,
+                                      load_constants_float_convert.size_blocks[2]);
+         load_constants_float_convert.guest_offset += level_array_layer_stride_bytes;

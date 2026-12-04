@@ -271,7 +271,7 @@ final class GameLibrary: ObservableObject {
         setenv("MVK_CONFIG_FAST_MATH_ENABLED", safe ? "2" : "1", 1)
         setenv("NFSMW_SPEED_TEST", speedTest ? "1" : "0", 1)
         if speedTest { log("Play: speed test (background export copy and the old waiting copy, in turn)") }
-        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math, background export copy)")")
+        log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math, background export copy started early)")")
         crashlog_redirect_stderr()
         // A crash then also copies the end of ReXGlue's own log into shell-log.txt.
         crashlog_set_rexglue_logs(documents.appendingPathComponent("rexglue/logs").path)

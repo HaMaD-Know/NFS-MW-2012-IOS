@@ -67,9 +67,11 @@ struct GameImportPanel: View {
                         .buttonStyle(.bordered)
                     Button("⏱ Speed test") { library.play(speedTest: true) }
                         .buttonStyle(.bordered)
+                    Button("📋 D3D log") { library.play(d3dLog: true) }
+                        .buttonStyle(.bordered)
                 }
                 .disabled(library.busy)
-                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the speed changes; Play (safe) draws like 0.1.31, if Play shows a wrong picture or crashes. Speed test: drive in the open world for 3 minutes; every 20 s it switches between the new background export copy and the old one that waits for the GPU (the picture stays normal).")
+                Text("Starts the game from your disc image. Connect the controller first. To stop, close the app. Play uses the speed changes; Play (safe) draws like 0.1.31, if Play shows a wrong picture or crashes. Speed test: drive in the open world for 3 minutes; every 20 s it switches between the new background export copy and the old one that waits for the GPU (the picture stays normal). D3D log: like Play, and also writes how often the game calls each graphics function per frame to rexglue/logs/d3d-calls.log (Metal renderer step).")
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)
             } else {

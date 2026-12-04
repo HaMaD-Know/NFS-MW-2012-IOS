@@ -236,7 +236,10 @@ final class GameLibrary: ObservableObject {
     /// speed changes. Upload batching (0.1.36) is off in both since 0.1.37.
     /// speedTest: patch 0029's speed test (shell 0.1.34), which leaves out one kind of GPU work
     /// at a time to measure what the iPad GPU spends a frame on.
-    func play(safe: Bool = false, speedTest: Bool = false) {
+    /// d3dLog: Metal renderer Tool 2 (MetalRenderer/CallLog): the private build's pass-through
+    /// hooks on the game's Direct3D functions count calls per frame and write
+    /// Documents/rexglue/logs/d3d-calls.log. Off in every other Play.
+    func play(safe: Bool = false, speedTest: Bool = false, d3dLog: Bool = false) {
         refreshTestManifest()
         guard sourceIsImage, let url = resolveBookmark() else {
             publish(.noGame, title: "Choose the disc image first",
@@ -272,6 +275,9 @@ final class GameLibrary: ObservableObject {
         // turns it off for the translated shaders, which mark much of their math as precise.
         setenv("MVK_CONFIG_FAST_MATH_ENABLED", safe ? "2" : "1", 1)
         setenv("NFSMW_SPEED_TEST", speedTest ? "1" : "0", 1)
+        setenv("NFSMW_D3D_LOG", d3dLog ? "1" : "0", 1)
+        setenv("NFSMW_D3D_LOG_PATH", documents.appendingPathComponent("rexglue/logs/d3d-calls.log").path, 1)
+        if d3dLog { log("Play: D3D call log on (rexglue/logs/d3d-calls.log every 300 frames)") }
         if speedTest { log("Play: speed test (background export copy and the old waiting copy, in turn)") }
         log("Play: \(safe ? "safe drawing (as 0.1.31)" : "speed changes on (trimming, fast math, background export copy started early, bigger texture cache)")")
         crashlog_redirect_stderr()

@@ -282,3 +282,71 @@ The biggest unknowns stay the same:
 - how many shaders the data files hold, and whether they all translate as cleanly;
 - tiling;
 - the Xbox-only picture formats.
+
+## 9. Baseline: the emulated GPU path while driving (shells 0.1.39/0.1.40, M2 iPad)
+
+These are the numbers the Metal renderer must beat. They are measured per 10 s of driving in the
+open world, at about **6 fps**:
+
+| What | Per 10 s | Per frame (about 60 frames) |
+|---|---:|---:|
+| GPU busy time (GPU timestamps) | 8.6–9.0 s | about 145 ms: **the GPU is the limit** |
+| Draws | about 380,000 | about 6,300 |
+| Render passes | about 48,000 | about 800 |
+| Uploads to the GPU | about 42,000 (1.1 GB) | about 700 (18 MB) |
+| Texture-load dispatches (untiling, format conversion) | about 60,000 (7.2 GB) | about 1,000 (120 MB) |
+| Textures thrown away because the GPU wrote them (resolve → render-to-texture) | about 6,000 | about 100 |
+| Textures thrown away because the CPU wrote them | about 1,000 | about 17 |
+
+- Texture cache: only about 140 MB in use, and nothing evicted by the size limit. The reloads
+  come from invalidation, not from a small cache.
+- Earlier speed-test split (patches 0029/0030, each part left out in turn):
+  - fragment shading about 45%;
+  - everything except the draws about 35% (render passes, copies, texture loads, resolves);
+  - vertex work about 20%.
+- BC (DXT) texture formats are native on this GPU, so they need no conversion.
+
+**What the Metal renderer removes from this list:**
+- **Render passes:** about 800 per frame come from EDRAM emulation (render-target transfers and
+  resolves). A direct renderer needs about one pass per real render target change; the game's
+  own count is unknown until the D3D log.
+- **Texture loads:** 120 MB of texture-load work per frame. A direct renderer creates each
+  texture once in a Metal format. Untiling happens once at load, not again after every GPU
+  write.
+- **GPU-write invalidations:** about 100 per frame. A resolve becomes rendering straight into a
+  Metal texture, so nothing is invalidated and nothing reloaded.
+- **What stays:** the draws themselves (about 6,300) and the fragment shading the game really
+  needs. Each translated shader must also be at least as fast as the emulated one.
+
+So the first Metal frames should be judged on two things:
+- GPU time per frame (target under 33 ms for 30 fps);
+- render passes and texture loads per frame, which should fall from about 800 and 1,000 to
+  roughly the game's own render-target count.
+
+## 10. Phase 2: the D3D call log on the iPad (2026-12-04)
+
+Tool 2 is wired into the private app build. It is off by default.
+
+- **Private build:** the `metal-hooks` branch (9cc9cdd) changes `translate-game.yml`
+  (`NFSMW_D3D_HOOKS: "1"`).
+  - After the translation cache is saved, the translate job runs the finder and
+    `d3d_hook_gen.py --embed-runtime`.
+  - It adds ONE file, `generated/hawaii/nfsmw_d3d_hooks.cpp`: 203 pass-through hooks with the
+    logger inside.
+  - The app build compiles it into the game module. No new header is added, so the other
+    compiled game objects are reused and only this file compiles on the Mac.
+  - Both steps are continue-on-error: on any failure the app is built without the hooks.
+- **Shell (this branch):** a new **📋 D3D log** button starts the normal Play with
+  `NFSMW_D3D_LOG=1`. The report goes to `Documents/rexglue/logs/d3d-calls.log`.
+  - Every other Play sets `NFSMW_D3D_LOG=0`.
+  - The logger decides at the first hooked call, after the shell has set the variable.
+  - When off, a hook checks one flag and calls the original.
+- **Checked:**
+  - Locally (stand-in ReXGlue types): off and on both pass every call to the original, the
+    per-frame counts are right, and nothing is written when off.
+  - On the private CI (run 47354611355): the one-file hook source compiles against the real translated headers,
+    after the module's precompiled header, as the app build compiles it.
+  - **Not yet run on the iPad.**
+- **What the iPad test should give:** per-frame calls of each hooked function (draw, state,
+  wait and present functions) and their first arguments. With these we can name the Direct3D
+  functions and start phase C (first frame in Metal).

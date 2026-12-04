@@ -45,18 +45,26 @@ bool EnvOn() {
 std::string ReportPath() {
   if (const char* p = std::getenv("NFSMW_D3D_LOG_PATH"); p && *p) return p;
   const char* home = std::getenv("HOME");
-  return std::string(home ? home : ".") + "/Documents/rexglue/logs/d3d-calls.txt";
+  return std::string(home ? home : ".") + "/Documents/rexglue/logs/d3d-calls.log";
 }
 
-int InitEnabled() {
-  if (!EnvOn()) return 0;
-  if (const char* f = std::getenv("NFSMW_D3D_LOG_FRAMES")) {
-    long n = std::strtol(f, nullptr, 10);
-    if (n > 0 && n < 100000) g_report_frames = static_cast<uint32_t>(n);
-  }
-  g_path = ReportPath();
-  g_window_start = std::chrono::steady_clock::now();
-  return 1;
+// Decided once, at the first hooked call (during Play, after the shell has set the variables);
+// the game module is loaded at app start, before the shell knows which Play was chosen.
+int DecideEnabled() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    int on = EnvOn() ? 1 : 0;
+    if (on) {
+      if (const char* f = std::getenv("NFSMW_D3D_LOG_FRAMES")) {
+        long n = std::strtol(f, nullptr, 10);
+        if (n > 0 && n < 100000) g_report_frames = static_cast<uint32_t>(n);
+      }
+      g_path = ReportPath();
+      g_window_start = std::chrono::steady_clock::now();
+    }
+    nfsmw_d3dlog_enabled = on;
+  });
+  return nfsmw_d3dlog_enabled;
 }
 
 // Ends a frame: folds each function's frame count into its maximum.
@@ -78,7 +86,7 @@ void EndFrame() {
 
 extern "C" {
 
-volatile int nfsmw_d3dlog_enabled = InitEnabled();
+volatile int nfsmw_d3dlog_enabled = -1;  // -1 = not decided yet
 
 int nfsmw_d3dlog_register(const NfsmwD3DFunc* table, uint32_t count, int32_t present_index) {
   if (g_table) return 0;  // one table per process
@@ -90,7 +98,8 @@ int nfsmw_d3dlog_register(const NfsmwD3DFunc* table, uint32_t count, int32_t pre
 }
 
 void nfsmw_d3dlog_enter(uint32_t index, uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6) {
-  if (!g_table || index >= g_count) return;
+  if (nfsmw_d3dlog_enabled < 0 && !DecideEnabled()) return;
+  if (nfsmw_d3dlog_enabled == 0 || !g_table || index >= g_count) return;
   Slot& s = g_slots[index];
   s.window_calls.fetch_add(1, std::memory_order_relaxed);
   s.frame_calls.fetch_add(1, std::memory_order_relaxed);
@@ -106,7 +115,7 @@ void nfsmw_d3dlog_enter(uint32_t index, uint32_t r3, uint32_t r4, uint32_t r5, u
 }
 
 void nfsmw_d3dlog_flush(void) {
-  if (!g_table) return;
+  if (nfsmw_d3dlog_enabled != 1 || !g_table) return;
   std::lock_guard<std::mutex> lock(g_report_mutex);
   const uint32_t frames = g_window_frames.exchange(0, std::memory_order_relaxed);
   const auto now = std::chrono::steady_clock::now();

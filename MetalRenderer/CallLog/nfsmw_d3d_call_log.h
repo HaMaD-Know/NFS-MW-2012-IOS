@@ -3,12 +3,13 @@
 // Tools/d3d_hook_gen.py writes one pass-through hook per Direct3D candidate function found by the
 // GPU function finder. Each hook calls nfsmw_d3dlog_enter() and then the original function, so
 // the game behaves exactly as before. Logging is OFF unless the environment variable
-// NFSMW_D3D_LOG=1 is set when the app starts; off, a hook costs one load and one branch.
+// NFSMW_D3D_LOG=1 is set before the first hooked call (the shell's "D3D log" Play sets it); the
+// choice is made once, at that first call. Off, a hook costs one load and one branch.
 //
 // On: calls are counted per function and per frame (a frame ends at each call of the function
 // marked "present", the one that calls VdSwap). Every NFSMW_D3D_LOG_FRAMES frames (default 300,
 // about 10 s at 30 fps) a report is appended to NFSMW_D3D_LOG_PATH (default
-// $HOME/Documents/rexglue/logs/d3d-calls.txt): per function calls per frame (average and
+// $HOME/Documents/rexglue/logs/d3d-calls.log): per function calls per frame (average and
 // maximum) and the r3-r6 arguments of its first calls in that window.
 #pragma once
 
@@ -25,7 +26,7 @@ typedef struct NfsmwD3DFunc {
   const char* role;    // "draw", "present", "wait", "init", "packets", "api"
 } NfsmwD3DFunc;
 
-// 1 when logging is on. Set once at start-up from NFSMW_D3D_LOG.
+// -1 until the first hooked call decides, then 1 (logging on) or 0 (off) for the rest of the run.
 extern volatile int nfsmw_d3dlog_enabled;
 
 // Registers the hook table (called once by the generated file's static initializer).

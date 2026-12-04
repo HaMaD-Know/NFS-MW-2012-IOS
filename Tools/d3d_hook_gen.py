@@ -21,8 +21,13 @@ The output names only guest addresses (metadata), but it must be compiled togeth
 translated game code (the hooks override weak symbols of the game module), so it is generated
 and built only in the private build.
 
+With --embed-runtime DIR the call logger (DIR/nfsmw_d3d_call_log.h and .cpp) is copied into the
+same file, so the private build adds ONE .cpp to the game module folder and no header: the app
+build then reuses every other compiled game object (a new header there would recompile them all).
+
 usage: d3d_hook_gen.py gpu_functions.json out.cpp [--module hawaii] [--funcs-header hawaii_funcs.h]
                        [--block 0x89650000-0x89680000] [--no-outside] [--max N]
+                       [--embed-runtime MetalRenderer/CallLog]
        d3d_hook_gen.py --self-test
 """
 import argparse
@@ -89,7 +94,18 @@ def select(scan, module, lo, hi, outside, limit):
     return chosen
 
 
-def generate(chosen, module, funcs_header):
+def embed(runtime_dir):
+    """The logger's header and source, without their #include of the header."""
+    parts = []
+    for name in ("nfsmw_d3d_call_log.h", "nfsmw_d3d_call_log.cpp"):
+        with open(os.path.join(runtime_dir, name), encoding="utf-8") as f:
+            text = f.read()
+        text = "\n".join(l for l in text.splitlines() if l.strip() != '#include "nfsmw_d3d_call_log.h"')
+        parts.append(f"// ---- {name} (embedded) ----\n" + text.replace("#pragma once", "") + "\n")
+    return parts
+
+
+def generate(chosen, module, funcs_header, runtime_dir=None):
     rows, hooks = [], []
     present = -1
     for i, f in enumerate(chosen):
@@ -98,8 +114,13 @@ def generate(chosen, module, funcs_header):
             present = i
         rows.append(f'    {{0x{int(f["address"], 16):08X}u, {f["depth"]}u, {f["call_sites_to_it"]}u, "{role}"}},')
         hooks.append(f"NFSMW_D3D_HOOK({i}, {f['function']})")
-    return HEADER.format(count=len(chosen), module=module, funcs_header=funcs_header,
+    text = HEADER.format(count=len(chosen), module=module, funcs_header=funcs_header,
                          table="\n".join(rows), present=present) + "\n".join(hooks) + "\n"
+    if runtime_dir:
+        header, source = embed(runtime_dir)
+        text = text.replace('#include "nfsmw_d3d_call_log.h"\n', header)
+        text += "\n" + source
+    return text
 
 
 def parse_block(s):
@@ -154,6 +175,7 @@ def main():
     p.add_argument("--block", default="0x89650000-0x89680000")
     p.add_argument("--no-outside", action="store_true")
     p.add_argument("--max", type=int, default=0)
+    p.add_argument("--embed-runtime", default=None)
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args()
     if a.self_test:
@@ -164,7 +186,7 @@ def main():
         scan = json.load(f)
     lo, hi = parse_block(a.block)
     chosen = select(scan, a.module, lo, hi, not a.no_outside, a.max)
-    text = generate(chosen, a.module, a.funcs_header)
+    text = generate(chosen, a.module, a.funcs_header, a.embed_runtime)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
